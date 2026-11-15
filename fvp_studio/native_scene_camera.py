@@ -179,6 +179,19 @@ class NativeSceneCamera:
             raise ValueError("此版本的原生镜头运动调用链尚未接通；不会借用其他游戏的镜头参数。")
         span, child, fast_path, factors, caches, proofs = candidates[0]
         self.address, self.factors, self.cache_slots, self.native_arity = span.start, factors, caches, span.args
+        # A cross-page move must also clear the native text gate. Prove this
+        # route separately; ordinary camera support does not imply it exists.
+        self.continuous_proofs = {}
+        for curve in (2, 3):
+            parameters = {4: curve, 6: 0, 7: -1, 8: 0, 9: 0, 10: None}
+            if span.args == 12:
+                parameters[11] = -1
+            trace = flow.trace(span.start, literal_arguments=parameters,
+                non_nil_arguments=(0, 1, 2, 3, 5), max_joined_values=128, max_instructions=2048)
+            if (trace['status'] == 'proven_static_argument_flow'
+                    and trace.get('calls') == proofs[curve].get('calls')
+                    and camera_cache(trace) == caches):
+                self.continuous_proofs[curve] = trace
         setters = {s.start for s in spans if (recipe := coordinate_delegate(flow, s, "V3DSet", 3))
                    is not None and recipe[0] == self.factors}
         resets = []
@@ -223,6 +236,7 @@ class NativeSceneCamera:
         self.viewport = tuple(extract_exe_viewport((target.root / target.executable).read_bytes(),
                                                   self.analysis.header.game_mode)["viewport"])
         self.pending = False
+        self.continuous = False
         self._motion_start = self.current
         self.zoom_range = zoom_range(self.plane, self.baseline, self.viewport)
         if len({s.name for s in self.source.header.syscalls}) != len(self.source.header.syscalls):
@@ -240,6 +254,8 @@ class NativeSceneCamera:
             zoom_range=self.zoom_range,
             xy_quantization="original_float32_and_FloatToInt" if child is not None else "native_integer_coordinates",
             native_duration_and_skip_policy_preserved=True, nonblocking_flow=proofs,
+            continuous_supported=len(self.continuous_proofs) == 2,
+            continuous_text_gate_flow=self.continuous_proofs,
             source_dependencies=self.closure.describe(), runtime_binding=pair,
             game_name_switch_used=False, source_size_rule_changed=False, runtime_verified=False)
 
@@ -262,7 +278,7 @@ class NativeSceneCamera:
                      for i in (0, 1)) + (camera[2],)
 
     def join(self):
-        if not self.pending:
+        if not self.pending or self.continuous:
             return
         start = len(self.source.original_bytes) + len(self.output)
         test = self.syscall("V3DMotionTest") + b"\x14"
@@ -288,6 +304,7 @@ class NativeSceneCamera:
             raise ValueError(f"镜头取景会越过在场图层；此处最高可用 {bounds['max_percent']}%，请调整倍率或景深。")
         check_camera_path(self.current, camera, [self.plane, *depths])
         logical = self.logical_coordinates(camera)
+        self.stop_continuous()
         self.join()
         self._motion_start = self.current
         if duration == 0:
@@ -307,8 +324,50 @@ class NativeSceneCamera:
             target_camera_is_nominal=bool(self.factors != (1., 1.)),
             arguments=list(args), original_helper=self.address))
 
-    def finish(self):
-        self.join()
+    def emit_continuous(self, event, states=()):
+        from .gui_intro_program import CAMERA, event_values
+        values = event_values(CAMERA, {k: v for k, v in event.items() if k != 'kind'})
+        if len(self.continuous_proofs) != 2:
+            raise ValueError('此目标尚未证实跨页镜头的非阻塞文字门控。')
+        states = tuple(states)
+        distance = self.plane - self.baseline[2]
+        depths = [min(s['z'], s.get('_depth_start', s['z'])) for s in states]
+        bounds = zoom_range(self.plane, self.baseline, self.viewport, depths=depths)
+        def position(frame):
+            if frame['zoom'] > bounds['max_percent']:
+                raise ValueError('持续镜头取景会越过在场图层。')
+            return (_round(self.baseline[0] + (frame['cx']-640) * self.viewport[0]/1280 * distance/1000),
+                    _round(self.baseline[1] + (frame['cy']-360) * self.viewport[1]/720 * distance/1000),
+                    _round(self.plane-distance*100/frame['zoom']))
+        start, end = position(values['from']), position(values['to'])
+        check_camera_path(start, end, [self.plane, *depths])
+        # Stop applies the endpoint, never a frozen intermediate frame. The
+        # authored start is therefore explicit and is installed immediately.
+        if not self.continuous:
+            self.join()
+        self.current = start
+        self.restore_current()
+        args = (*self.logical_coordinates(end), values['duration_ms'], values['curve'], True, 0, -1, 0, 0, None)
+        if self.native_arity == 12:
+            args += (-1,)
+        self.output.extend(b''.join(_encode_push(v, 'shift_jis') for v in args) + _call(self.address))
+        self.current, self._motion_start = end, start
+        self.pending, self.continuous = True, True
+        self.operations.append(dict(continuous=True, authored_from=values['from'], authored_to=values['to'],
+            arguments=list(args), original_helper=self.address, wait_gate=0, text_gate=0,
+            nominal_duration_ms=values['duration_ms'], wall_clock_duration_guaranteed=False))
+
+    def stop_continuous(self):
+        if self.continuous:
+            self.restore_current()
+            self.pending, self.continuous = False, False
+            self.operations.append(dict(continuous_stop=True, policy='apply_authored_endpoint',
+                                        waits_for_motion=False, freezes_current_frame=False))
+
+    def finish(self, *, wait=True):
+        if wait and not self.continuous:
+            self.join()
+        self.pending, self.continuous = False, False
         self.current = self.baseline
         self.restore_current()
 

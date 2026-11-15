@@ -339,7 +339,7 @@ class NativePortraitSlots:
             {"entry_selector_" + str(s.selector): s for s in self.slots}, entry_all=True)
 
     def _compile_lifecycle(self, document, assignments, *, entry_all=False):
-        if document.source_sha256 != self.source_sha256 or document.original_bytes != self._source_bytes:
+        if document.original_bytes != self._source_bytes:
             raise NativePortraitAcceptanceError("角色槽属于另一份目标 HCB。")
         if (not isinstance(assignments, Mapping) or not 1 <= len(assignments) <= (64 if entry_all else 4)
                 or any(not isinstance(a, str) or not a for a in assignments)

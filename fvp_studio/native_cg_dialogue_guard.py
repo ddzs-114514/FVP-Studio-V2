@@ -484,7 +484,7 @@ class NativeCGDialogueGuard(_NativeDialogueGuard):
         from .native_background_backend import _literal
         parents, evidence = set(), []
         for plan in self.presentation.stage.plans:
-            plan["closure"].compile_snapshot(self.backend.source)
+            plan["closure"].validate_snapshot_source(self.backend.source)
             effects, _, _, _ = self.presentation.stage._creator(plan["creator"],
                 tuple(_literal(v) for v in plan["creator_arguments"]),
                 plan["creator_globals"], plan["graph"])

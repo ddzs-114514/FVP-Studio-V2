@@ -22,6 +22,7 @@ from .bin_archive import (
     infer_archive_hzc_alpha_storage,
 )
 from .hcb import HcbDocument, HcbError, Instruction
+from .native_read_session import call_sites, function_ranges, shared_document_read
 from .hoshimemo_portrait_backend import (
     BinaryFingerprint,
     CodeRegionFingerprint,
@@ -121,17 +122,12 @@ def _integer_value(item: Instruction) -> int | None:
         return None
 
 
+@shared_document_read
 def _function_spans(document: HcbDocument) -> tuple[_FunctionSpan, ...]:
     instructions = document.instructions
-    starts = [
-        index
-        for index, item in enumerate(instructions)
-        if item.mnemonic == "init_stack"
-    ]
     syscall_names = document.syscall_names
     result: list[_FunctionSpan] = []
-    for position, start_index in enumerate(starts):
-        end_index = starts[position + 1] if position + 1 < len(starts) else len(instructions)
+    for start_index, end_index in function_ranges(document):
         body = tuple(instructions[start_index:end_index])
         if not body:
             continue
@@ -1109,7 +1105,12 @@ def _selector_pre_scene_clear_evidence(
     instructions = analysis_document.instructions
     matches: list[tuple[int, int]] = []
     sequence_length = 4 + apply_nil_count
-    for index in range(max(0, len(instructions) - sequence_length + 1)):
+    # Only this clear function's callers can start a matching sequence. The
+    # same per-read call index serves every selector; byte checks remain exact.
+    for call_index in call_sites(analysis_document).get(int(clear_target), ()):
+        index = call_index - 2
+        if index < 0:
+            continue
         sequence = instructions[index : index + sequence_length]
         if len(sequence) != sequence_length:
             continue

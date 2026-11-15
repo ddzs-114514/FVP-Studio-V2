@@ -51,14 +51,17 @@ class NativeTargetProfileError(HcbError):
     """Raised when a discovery report cannot seed a target profile."""
 
 
-def _canonical_sha256(value: Any) -> str:
-    payload = json.dumps(
+def _canonical_json(value: Any) -> str:
+    return json.dumps(
         value,
         ensure_ascii=False,
         separators=(",", ":"),
         sort_keys=True,
-    ).encode("utf-8")
-    return hashlib.sha256(payload).hexdigest()
+    )
+
+
+def _canonical_sha256(value: Any) -> str:
+    return hashlib.sha256(_canonical_json(value).encode("utf-8")).hexdigest()
 
 
 def _require_discovery(discovery: Mapping[str, Any]) -> None:
@@ -650,7 +653,7 @@ def review_native_target_profile(
         _append_once(blockers, "analysis_hcb_identity_mismatch")
 
     seed = discovery.get("profile_seed") if isinstance(discovery.get("profile_seed"), Mapping) else {}
-    if _canonical_sha256(profile.get("native_symbols", {})) != _canonical_sha256(
+    if _canonical_json(profile.get("native_symbols", {})) != _canonical_json(
         seed.get("native_symbols", {})
     ):
         _append_once(blockers, "discovered_native_symbols_changed")
@@ -949,9 +952,9 @@ def review_native_target_profile(
         if not isinstance(declared, Mapping):
             _append_once(blockers, f"archive_route_missing:{role}")
             continue
-        if _canonical_sha256(
+        if _canonical_json(
             _resource_route_locked_identity(declared)
-        ) != _canonical_sha256(_resource_route_locked_identity(expected)):
+        ) != _canonical_json(_resource_route_locked_identity(expected)):
             _append_once(
                 blockers,
                 f"archive_route_discovery_mismatch:{role}",

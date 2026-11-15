@@ -250,94 +250,14 @@ class FileArchiveAppendResult:
         }
 
 
-def _parse_archive_index(data: bytes) -> _BinArchiveIndex:
-    if not isinstance(data, bytes) or len(data) < 8:
-        raise BinArchiveError("BIN 文件头被截断")
-    count, names_size = struct.unpack_from("<II", data, 0)
-    table_start = 8
-    table_end = table_start + count * 12
-    names_end = table_end + names_size
-    if table_end < table_start or names_end < table_end or names_end > len(data):
+def _parse_directory_index(metadata: bytes, total_size: int) -> _BinArchiveIndex:
+    count, names_size = struct.unpack_from("<II", metadata, 0)
+    table_end = 8 + count * 12
+    metadata_end = table_end + names_size
+    if metadata_end != len(metadata) or metadata_end > total_size:
         raise BinArchiveError("BIN 表或名称区越界")
-    names_blob = data[table_end:names_end]
-    entries: list[_BinEntryIndex] = []
-    seen_names: set[bytes] = set()
-    occupied: list[tuple[int, int, int]] = []
-    for index in range(count):
-        name_offset, file_offset, file_size = struct.unpack_from(
-            "<III", data, table_start + index * 12
-        )
-        if name_offset >= names_size:
-            raise BinArchiveError(f"BIN 第 {index} 项名称偏移越界")
-        name_end = names_blob.find(b"\0", name_offset)
-        if name_end < 0:
-            raise BinArchiveError(f"BIN 第 {index} 项名称未终止")
-        name_bytes = names_blob[name_offset:name_end]
-        if not name_bytes:
-            raise BinArchiveError(f"BIN 第 {index} 项名称为空")
-        if name_bytes in seen_names:
-            raise BinArchiveError(f"BIN 含重复资源名: {name_bytes!r}")
-        seen_names.add(name_bytes)
-        try:
-            name = name_bytes.decode("cp932")
-        except UnicodeDecodeError as exc:
-            raise BinArchiveError(
-                f"BIN 第 {index} 项名称不是 Windows 日文 CP932"
-            ) from exc
-        file_end = file_offset + file_size
-        if file_offset < names_end or file_end < file_offset or file_end > len(data):
-            raise BinArchiveError(f"BIN 资源 {name} 的数据范围越界")
-        for other_start, other_end, other_index in occupied:
-            if file_offset < other_end and other_start < file_end:
-                raise BinArchiveError(
-                    f"BIN 资源数据重叠: 第 {other_index} 项与第 {index} 项"
-                )
-        occupied.append((file_offset, file_end, index))
-        entries.append(
-            _BinEntryIndex(
-                index=index,
-                name=name,
-                name_bytes=name_bytes,
-                name_offset=name_offset,
-                file_offset=file_offset,
-                file_size=file_size,
-            )
-        )
-    return _BinArchiveIndex(tuple(entries), names_size, names_end)
-
-
-def _read_exact(handle: BinaryIO, size: int, label: str) -> bytes:
-    value = handle.read(size)
-    if len(value) != size:
-        raise BinArchiveError(f"{label}被截断")
-    return value
-
-
-def _parse_archive_file_index(
-    path: str | Path,
-) -> tuple[_BinArchiveIndex, int, bytes, os.stat_result]:
-    """Read and validate only one BIN's directory region from disk."""
-
-    archive_path = Path(path).expanduser().resolve()
-    if archive_path.is_symlink() or not archive_path.is_file():
-        raise BinArchiveError(f"BIN 文件不存在或不是普通文件: {archive_path}")
-    try:
-        before = archive_path.stat()
-        total_size = int(before.st_size)
-        with archive_path.open("rb") as handle:
-            header = _read_exact(handle, 8, "BIN 文件头")
-            count, names_size = struct.unpack("<II", header)
-            table_size = count * 12
-            metadata_end = 8 + table_size + names_size
-            if metadata_end < 8 or metadata_end > total_size:
-                raise BinArchiveError("BIN 表或名称区越界")
-            table = _read_exact(handle, table_size, "BIN 目录表")
-            names_blob = _read_exact(handle, names_size, "BIN 名称区")
-    except BinArchiveError:
-        raise
-    except OSError as exc:
-        raise BinArchiveError(f"无法读取 BIN 目录: {archive_path}") from exc
-
+    table = metadata[8:table_end]
+    names_blob = metadata[table_end:metadata_end]
     entries: list[_BinEntryIndex] = []
     seen_names: set[bytes] = set()
     ranges: list[tuple[int, int, int, str]] = []
@@ -387,12 +307,70 @@ def _parse_archive_file_index(
                 f"BIN 资源数据重叠: 第 {left[2]} 项 {left[3]} 与"
                 f"第 {right[2]} 项 {right[3]}"
             )
-    return (
-        _BinArchiveIndex(tuple(entries), names_size, metadata_end),
-        total_size,
-        header + table + names_blob,
-        before,
-    )
+    return _BinArchiveIndex(tuple(entries), names_size, metadata_end)
+
+
+@functools.lru_cache(maxsize=16)
+def _cached_directory_index(metadata: bytes, total_size: int) -> _BinArchiveIndex:
+    return _parse_directory_index(metadata, total_size)
+
+
+def _directory_index(metadata: bytes, total_size: int) -> _BinArchiveIndex:
+    # Cache exact directory bytes, not just path/mtime: even a same-stat edit
+    # must invalidate the index. Never retain full multi-gigabyte BIN payloads.
+    if len(metadata) <= 512 * 1024:
+        return _cached_directory_index(metadata, total_size)
+    return _parse_directory_index(metadata, total_size)
+
+
+def _parse_archive_index(data: bytes) -> _BinArchiveIndex:
+    if not isinstance(data, bytes) or len(data) < 8:
+        raise BinArchiveError("BIN 文件头被截断")
+    count, names_size = struct.unpack_from("<II", data, 0)
+    metadata_end = 8 + count * 12 + names_size
+    if metadata_end > len(data):
+        raise BinArchiveError("BIN 表或名称区越界")
+    return _directory_index(data[:metadata_end], len(data))
+
+
+def _read_exact(handle: BinaryIO, size: int, label: str) -> bytes:
+    value = handle.read(size)
+    if len(value) != size:
+        raise BinArchiveError(f"{label}被截断")
+    return value
+
+
+def _parse_archive_file_index(
+    path: str | Path,
+) -> tuple[_BinArchiveIndex, int, bytes, os.stat_result]:
+    """Read and validate only one BIN's directory region from disk."""
+
+    archive_path = Path(path).expanduser().resolve()
+    if archive_path.is_symlink() or not archive_path.is_file():
+        raise BinArchiveError(f"BIN 文件不存在或不是普通文件: {archive_path}")
+    try:
+        before = archive_path.stat()
+        total_size = int(before.st_size)
+        with archive_path.open("rb") as handle:
+            header = _read_exact(handle, 8, "BIN 文件头")
+            count, names_size = struct.unpack("<II", header)
+            table_size = count * 12
+            metadata_end = 8 + table_size + names_size
+            if metadata_end < 8 or metadata_end > total_size:
+                raise BinArchiveError("BIN 表或名称区越界")
+            table = _read_exact(handle, table_size, "BIN 目录表")
+            names_blob = _read_exact(handle, names_size, "BIN 名称区")
+        after = archive_path.stat()
+        if ((before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns)
+                != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns)):
+            raise BinArchiveError("BIN 目录在读取期间变化")
+    except BinArchiveError:
+        raise
+    except OSError as exc:
+        raise BinArchiveError(f"无法读取 BIN 目录: {archive_path}") from exc
+
+    metadata = header + table + names_blob
+    return _directory_index(metadata, total_size), total_size, metadata, before
 
 
 def archive_entry_names_file(path: str | Path) -> tuple[str, ...]:

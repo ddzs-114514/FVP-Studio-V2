@@ -65,8 +65,12 @@ def _buffer_mapping(primitive_expression, graph_expression, primitives):
     return result
 
 
-def _dominates(body, write_offset: int, read_offset: int) -> bool:
+def _dominates(body, write_offset: int, read_offset: int, *, document=None) -> bool:
     """A read is unreachable from the function entry when its write is removed."""
+    if document is not None and body:
+        from .native_read_session import memoized_native_read
+        key = (_dominates, body[0].offset, body[-1].offset, len(body), write_offset, read_offset)
+        return memoized_native_read(document, key, lambda: _dominates(body, write_offset, read_offset))
     by_offset = {x.offset: i for i, x in enumerate(body)}
     if write_offset not in by_offset or read_offset not in by_offset:
         return False
@@ -102,15 +106,16 @@ def _resolve_handle(value, trace, body, document):
             or reads[0].operands["value"] != slot):
         raise NativePortraitAcceptanceError("资源槽全局读取不是当前函数的原生指令。")
     writers = [x for x in trace["global_writes"] if int(x["slot"]) == slot and int(x["offset"]) < offset]
-    if len(writers) != 1 or not _dominates(body, int(writers[0]["offset"]), offset):
+    if len(writers) != 1 or not _dominates(body, int(writers[0]["offset"]), offset, document=document):
         raise NativePortraitAcceptanceError("资源槽读取没有唯一、必经的原生赋值。")
     writer = writers[0]
+    syscall_names = document.syscall_names
     for item in body:
         if not int(writer["offset"]) < item.offset < offset:
             continue
         if item.mnemonic == "call":
             raise NativePortraitAcceptanceError("资源槽赋值后经过未展开的函数调用。")
-        if item.mnemonic == "syscall" and document.syscall_names[item.operands["id"]] not in {"PartsAssign", "PartsSelect"}:
+        if item.mnemonic == "syscall" and syscall_names[item.operands["id"]] not in {"PartsAssign", "PartsSelect"}:
             raise NativePortraitAcceptanceError("资源槽赋值后经过未审核的系统调用。")
         if item.mnemonic == "pop_global" and item.operands["value"] == slot:
             raise NativePortraitAcceptanceError("资源槽读取前存在另一处赋值。")
@@ -157,6 +162,28 @@ def _sprite_helpers(document, source, flow, trace, primitive_expression, graph_e
 
 
 def extract_dispatcher_handles(source: HcbDocument, analysis: HcbDocument, dispatcher_record,
+                               *, selector: int, primitive_ids: tuple[int, int],
+                               action_code: int, outfit_code: int, flow=None):
+    from copy import deepcopy
+    from .native_read_session import memoized_native_read, native_read_is_active
+    def build():
+        return _extract_dispatcher_handles(source, analysis, dispatcher_record,
+            selector=selector, primitive_ids=primitive_ids, action_code=action_code,
+            outfit_code=outfit_code, flow=flow)
+    if (not native_read_is_active(source) or not native_read_is_active(analysis)
+            or (flow is not None and type(flow) is not NativeFunctionFlow)):
+        return build()
+    if flow is not None and flow.document is not analysis:
+        raise NativePortraitAcceptanceError("立绘参数流属于另一份脚本。")
+    key = (_extract_dispatcher_handles, source.original_bytes,
+           tuple((s.name, s.args) for s in source.header.syscalls),
+           tuple(int(dispatcher_record[k]) for k in ('start', 'end', 'args')),
+           (type(selector), selector), tuple((type(v), v) for v in primitive_ids),
+           (type(action_code), action_code), (type(outfit_code), outfit_code))
+    return deepcopy(memoized_native_read(analysis, key, build))
+
+
+def _extract_dispatcher_handles(source: HcbDocument, analysis: HcbDocument, dispatcher_record,
                                *, selector: int, primitive_ids: tuple[int, int],
                                action_code: int, outfit_code: int, flow=None):
     """Prove one patched-resource carrier; form/expression remain unrestricted.

@@ -182,7 +182,7 @@ class NativeVoiceBackend:
 
     def prepare(self, output):
         row = self.binding
-        row['closure'].compile_snapshot(self.audio.source)
+        row['closure'].validate_snapshot_source(self.audio.source)
         span = row['span']
         address = len(self.audio.source.original_bytes) + len(output) + 5
         argc = span.args + 2

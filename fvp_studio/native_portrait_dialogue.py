@@ -86,7 +86,7 @@ class NativePortraitDialogue:
                     or roots != {voice.dialogue_abi.print_target, voice.dialogue_abi.wait_target}
                     or suppress_scope != 'owned_scene_dialogue_only'):
                 raise NativePortraitAcceptanceError('配音台词克隆没有绑定同一目标的打印与等待入口。')
-            voice.binding['closure'].compile_snapshot(source)
+            voice.binding['closure'].validate_snapshot_source(source)
             suppressed.add(voice.binding['span'].start)
         if (not suppressed and cg_guard is None) or any(s not in spans for s in suppressed | roots):
             raise NativePortraitAcceptanceError("台词舞台交接缺少原生函数身份。")

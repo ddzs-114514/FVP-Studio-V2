@@ -192,9 +192,12 @@ def chapter_snapshot(request):
     try:
         object_only(request, "请求")
         required = {"schema", "request_id", "chapter_id", "document"}
-        if (not required.issubset(request) or set(request) - required - {REQUEST_FIELD}
+        if (not required.issubset(request) or set(request) - required - {REQUEST_FIELD, "local_portrait_bindings"}
                 or request["schema"] != REQUEST_SCHEMA):
             raise ValueError("章节生成请求不正确。")
+        if "local_portrait_bindings" in request:
+            from .gui_local_portrait import validate_bindings
+            validate_bindings(request["local_portrait_bindings"])
         enabled(request)
         ident(request["request_id"], "请求 ID")
         if len(canonical(request)) > MAX_BYTES:

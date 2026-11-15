@@ -13,6 +13,7 @@ import math
 from typing import Any, Iterable, Mapping
 
 from .hcb import HcbDocument, HcbError
+from .native_read_session import function_ranges
 
 
 FLOW_SCHEMA = "fvp-native-function-argument-flow/1"
@@ -126,11 +127,9 @@ class NativeFunctionFlow:
 
     def __init__(self, document: HcbDocument):
         self.document = document
-        starts = [i for i, x in enumerate(document.instructions) if x.mnemonic == "init_stack"]
         self.entries = {
-            document.instructions[i].offset: (i, starts[n + 1] if n + 1 < len(starts)
-                                               else len(document.instructions))
-            for n, i in enumerate(starts)
+            document.instructions[start].offset: (start, end)
+            for start, end in function_ranges(document)
         }
         self._global_write_cache: dict[int, tuple[frozenset[int], tuple[int, ...]]] = {}
 

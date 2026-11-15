@@ -223,7 +223,7 @@ class NativePortraitParallelMotion:
                 or not any(g is self._flag_group for g in storage.groups)
                 or self._compile_rows() != (self._old_code, self._new_code)):
             raise NativePortraitAcceptanceError("同拍运动的原生证据或已准备的计划发生变化。")
-        self._closure.compile_snapshot(document)
+        self._closure.validate_snapshot_source(document)
 
     def prepare(self, document: HcbDocument, helper_address: int) -> NativePortraitParallelMotionPlan:
         self.check(self.loader, document)

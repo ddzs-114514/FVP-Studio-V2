@@ -50,7 +50,7 @@ def native_chapter_plan(document, chapter_id):
     if document["project"].get("source") == "hoshi" and not any(
             (isinstance(scene.get('setup'), dict) and scene['setup'].get('cg') is not None)
             or any(isinstance(b, dict) and b.get('kind') == 'movie' for b in scene.get('beats', []))
-            or needs_native_gestures_or_cg_transition(scene)
+            or needs_native_gestures_or_cg_transition(scene, document['project'])
             for scene in scenes):
         raise ExportError("unsupported_target", "星空章节请沿用已有的章节输出入口。")
     # Keep the old compact straight-line form. Everything else gets explicit
@@ -72,7 +72,7 @@ def native_chapter_snapshot(request):
         raise GuiRuntimeError("invalid_request", "通用章节请求必须为对象。")
     required = {"schema", "request_id", "chapter_id", "document"}
     if (request.get("schema") != REQUEST_SCHEMA or not required.issubset(request)
-            or set(request) - required - {"target_encoding", CHECKPOINT_FIELD, *FILE_OPTIONS}):
+            or set(request) - required - {"target_encoding", CHECKPOINT_FIELD, *FILE_OPTIONS, "local_portrait_bindings"}):
         raise GuiRuntimeError("invalid_request", "通用章节请求缺少内容或包含未允许的选项。")
     plan = native_chapter_plan(request["document"], request["chapter_id"])
     scene_request = {k: deepcopy(v) for k, v in request.items() if k not in {"schema", "chapter_id"}}
@@ -203,8 +203,9 @@ def validate_native_chapter_program(program):
 
 
 class NativeChapterBuilder:
-    def __init__(self, runtime, document, chapter_id, *, native_rotation_converter=None):
+    def __init__(self, runtime, document, chapter_id, *, native_rotation_converter=None, local_portrait_resolver=None):
         self.runtime, self.document = runtime, document
+        self.local_portrait_resolver = local_portrait_resolver
         self.plan = native_chapter_plan(document, chapter_id)
         self.converter = native_rotation_converter
         self.resources = FrozenResources()
@@ -226,7 +227,8 @@ class NativeChapterBuilder:
             if len(canonical(scene)) > 512*1024:
                 raise ExportError("scene_size", "场景过大，请先拆分。")
             builder = SceneBuilder(self.runtime, project, scene, native_export_target=True,
-                native_rotation_converter=self.converter, story_variables=self.plan["variables"])
+                native_rotation_converter=self.converter, story_variables=self.plan["variables"],
+                local_portrait_resolver=self.local_portrait_resolver)
             block = builder.translate()
             self.issues.extend(i for i in builder.issues if i["code"] != "scope_isolated")
             if builder.has_errors or block is None:
@@ -302,7 +304,7 @@ class NativeChapterBuilder:
                             group[key] = ([remap[i] for i in group[key]] if isinstance(group[key], list)
                                 else remap[group[key]])
                     destination.append(group)
-            for name in ("backgrounds", "portraits", "cgs", "audios", "movies", "speakers"):
+            for name in ("backgrounds", "portraits", "cgs", "audios", "movies", "speakers", "local_portraits"):
                 destination = getattr(self.resources, name)
                 for key, value in getattr(builder.resources, name).items():
                     if key in destination and destination[key] != value:
@@ -348,9 +350,9 @@ class NativeChapterExporter(NativeSceneExporter):
     requires_paired_scene_state = True
     extra_event_kinds = {EXIT_KIND} | LOGIC_KINDS
 
-    def make_builder(self, request, *, native_rotation_converter):
+    def make_builder(self, request, *, native_rotation_converter, local_portrait_resolver=None):
         return NativeChapterBuilder(self.runtime, request["document"], request["chapter_id"],
-            native_rotation_converter=native_rotation_converter)
+            native_rotation_converter=native_rotation_converter, local_portrait_resolver=local_portrait_resolver)
 
     def build(self, request, update, **options):
         request = native_chapter_snapshot(request)

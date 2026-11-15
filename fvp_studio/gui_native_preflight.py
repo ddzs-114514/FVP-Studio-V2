@@ -31,6 +31,9 @@ from .gui_choice_tracks import (SCHEMA as TRACK_PROGRAM_SCHEMA, CONTRACT as TRAC
     KINDS as TRACK_KINDS, event_values as track_event_values)
 from .performance_workflow import SCHEMA as PROGRAM_SCHEMA, values, digest
 from .camera_zoom_limits import ZOOM_MIN, ZOOM_SCHEMA_MAX
+from .gui_intro_program import (KINDS as INTRO_KINDS, PAGE as INTRO_PAGE, END as INTRO_END,
+    CAMERA as INTRO_CAMERA, MAX_CAMERA_MS, PREVIEW_FIELDS as INTRO_PREVIEW_FIELDS,
+    event_values as intro_values)
 from .gui_native_cg import (SCHEMA as CG_PROGRAM_SCHEMA, CONTRACT as CG_CONTRACT,
     KINDS as CG_KINDS, GuiCgEmitter, event_values as cg_event_values,
     validate_gui_program, cg_scale)
@@ -83,6 +86,7 @@ class FrozenResources:
         self.audios = {}
         self.movies = {}
         self.speakers = {}
+        self.local_portraits = {}
         self.audio_target_root, self._audio_bindings = None, None
 
     def bg(self, event):
@@ -178,8 +182,9 @@ class GuiNativePreflight:
 
 class SceneBuilder:
     def __init__(self, runtime, project, scene, *, story_variables=None, native_export_target=False,
-                 native_rotation_converter=None):
+                 native_rotation_converter=None, local_portrait_resolver=None):
         self.runtime, self.project, self.scene = runtime, project, scene
+        self.local_portrait_resolver = local_portrait_resolver
         # Chapter/story generation owns initialization and shared route state.
         # An isolated scene must not silently drop those semantics.
         self.story_variables = story_variables
@@ -206,9 +211,11 @@ class SceneBuilder:
         self.camera_state = (640, 360, 100)
         self.background_state = None
         self.background_asset_id, self.background_blur_state = None, None
+        self.particle_state = None
         self.covered = False
         self.beat_ids, self.track_ids = set(), set()
         self.sway_plan = dict(starts={}, stops={})
+        self.intro_active = False
 
     @property
     def has_errors(self):
@@ -234,7 +241,16 @@ class SceneBuilder:
                   bg_values(k, f) if k in BG_KINDS else
                   blur_values(k, f) if k in BLUR_KINDS else
                   cg_event_values(k, f) if k in CG_KINDS else values(k, f))
-        if kind == 'Transition' and self.native_export_target and (fields or {}).get('method') == 'mask':
+        if kind in INTRO_KINDS:
+            if not self.native_export_target:
+                raise ValueError('引言与跨页镜头须使用当前目标绑定的原生输出。')
+            parsed = intro_values(kind, fields or {})
+        elif kind == 'GuiParticle':
+            from .gui_particle import event_values as particle_values
+            if not self.native_export_target:
+                raise ValueError('粒子须使用当前目标绑定的原生输出。')
+            parsed = particle_values(fields)
+        elif kind == 'Transition' and self.native_export_target and (fields or {}).get('method') == 'mask':
             from .gui_screen_transition import mask_values
             parsed = mask_values(fields)
         elif kind == 'GuiMovie' and self.native_export_target:
@@ -352,11 +368,12 @@ class SceneBuilder:
                 self.last_root_beat = index == len(beats)-1
                 self.translate_beat(beat, action_ids)
             self.location = dict(field="exit")
+            self.end_intro()
             self.add("End")
             self.location = {}
             from .gui_audio_program import KINDS as AUDIO_KINDS
             schema = (TRACK_PROGRAM_SCHEMA if any(e["kind"] in TRACK_KINDS for e in self.events)
-                      else CG_PROGRAM_SCHEMA if any(e["kind"] in CG_KINDS | AUDIO_KINDS | ACTOR_KINDS | BG_KINDS | BLUR_KINDS | SWAY_KINDS | {'GuiMovie'} for e in self.events)
+                      else CG_PROGRAM_SCHEMA if any(e["kind"] in CG_KINDS | AUDIO_KINDS | ACTOR_KINDS | BG_KINDS | BLUR_KINDS | SWAY_KINDS | INTRO_KINDS | {'GuiMovie', 'GuiParticle'} for e in self.events)
                       else PROGRAM_SCHEMA)
             return dict(schema=schema, source_root=str(self.root), title=title, events=self.events,
                 **(dict(native_parallel_swaps=self.native_parallel_swaps) if self.native_parallel_swaps else {}),
@@ -381,6 +398,12 @@ class SceneBuilder:
             if bid in self.beat_ids:
                 raise ValueError("节拍 ID 重复（包括各选项轨道）")
             self.beat_ids.add(bid)
+            if beat.get('kind') not in {'intro', 'transition', 'wait'}:
+                self.end_intro()
+            if location is not None and (beat.get('kind') == 'intro' or any(
+                    isinstance(a, dict) and isinstance(a.get('p'), dict) and 'introFrom' in a['p']
+                    for a in beat.get('actions', []))):
+                raise ValueError('原作引言暂不放入场景内选项轨道；请使用独立场景及场景出口。')
             for stop in self.sway_plan['stops'].get(bid, ()):
                 self.add(SWAY_STOP, dict(actor=self.actors[stop['target']][0],
                     loop_id=self.scene['id'] + '_' + stop['action_id']))
@@ -658,6 +681,9 @@ class SceneBuilder:
         owner, body = self.body_defs[selected]
         if owner != actor["char"]:
             raise ValueError("换装目标身体不属于该角色。")
+        if "local" in body:
+            return self.local_actor_parameters(key, body, expression=expression,
+                source_size=source_size, initial=body_id is None)
         ext = body.get("ext")
         if not isinstance(ext, dict):
             raise ValueError("角色身体不是原作导入素材，不能用示意图尺寸编译")
@@ -714,6 +740,27 @@ class SceneBuilder:
         self.parameters[key] = params
         return params
 
+    def local_actor_parameters(self, key, body, *, expression, source_size, initial):
+        if not self.native_export_target or self.local_portrait_resolver is None:
+            raise GuiRuntimeError("local_portrait_binding_required", "本地 PNG 立绘需要先准备素材，再使用目标绑定的原生导出。")
+        slot, actor = self.actors[key]
+        if initial and actor.get("nativeSize") is not None:
+            raise ValueError("本地 PNG 实例不能携带原作 nativeSize 证据。")
+        binding = self.local_portrait_resolver.resolve(body, self.resources)
+        expected = binding.manifest["src"]
+        override = {} if source_size else object_only(actor.get("ov"), "手动覆盖")
+        self.check_fields(override, ("bottomY", "height", "depth"), "手动覆盖")
+        params = values("Portrait", dict(actor=slot, source_game="Studio local PNG",
+            archive=str(binding.archive), body=binding.body_name,
+            expression=numeric(actor.get("expr") if expression is None else expression,
+                0, binding.face_meta["frame_count"]-1, "表情帧", integral=True),
+            stage_x=rounded(numeric(actor.get("x"), -640, 1920, "舞台 X")),
+            bottom_y=rounded(numeric(override.get("bottomY", expected["bottomY"]), -720, 1800, "下缘 Y")),
+            height=rounded(numeric(override.get("height", expected["height"]), 1, 10000, "立绘高度")),
+            depth=rounded(numeric(override.get("depth", expected["depth"]), 1000, 2400, "景深")), alpha=255))
+        self.parameters[key] = params
+        return params
+
     def load_actor(self, key, alpha):
         if self.cg_state is not None:
             raise ValueError("CG 尚未退场，不能加载普通立绘")
@@ -738,6 +785,11 @@ class SceneBuilder:
         self.add("Portrait", {**params, "alpha": alpha})
         self.present.add(key)
 
+    def end_intro(self):
+        if self.intro_active:
+            self.add(INTRO_END)
+            self.intro_active = False
+
     def beat(self, beat, action_ids):
         kind, actions = beat.get("kind"), beat.get("actions")
         if kind == 'movie':
@@ -745,10 +797,19 @@ class SceneBuilder:
             return
         allowed = {"id", "kind", "actions", "check", "effects"}
         allowed |= {"speaker", "text", "voice"} if kind == "line" else {"method", "dur", "mask"} if kind == "transition" else {"prompt", "options", "merge"} if kind == "choice" else set()
+        if kind == 'intro':
+            allowed |= {'text', 'nativePresentation'} | INTRO_PREVIEW_FIELDS
         self.check_fields(beat, allowed, "节拍")
-        if kind not in ("line", "wait", "transition", "choice"):
+        if kind not in ("line", "wait", "transition", "choice", 'intro'):
             self.issue("error", "unsupported_beat", "当前支持台词、等待、整幕转场和场景内选项", field="kind")
             return
+        if kind == 'intro':
+            if not self.native_export_target:
+                raise ValueError('引言须使用当前目标绑定的原生输出。')
+            if self.cg_state is not None or self.present:
+                raise ValueError('原作引言请使用背景空镜；先让 CG 和角色退场，再进入引言。')
+            intro_values(INTRO_PAGE, dict(line_id=beat['id'], text=beat.get('text'),
+                native_presentation=beat.get('nativePresentation')))
         if not isinstance(actions, list) or len(actions) > 32:
             raise ValueError("节拍动作数超限或不是数组")
         if "effects" in beat:
@@ -765,12 +826,14 @@ class SceneBuilder:
                     raise ValueError("动作 ID 重复")
                 action_ids.add(aid)
                 object_only(action.get("p"), "动作参数")
-                numeric(action.get("dur"), 0, 6000, "动作时长", integral=True)
+                continuous = action.get('type') == 'camera' and 'introFrom' in action['p']
+                numeric(action.get("dur"), 200 if continuous else 0,
+                        MAX_CAMERA_MS if continuous else 6000, "动作时长", integral=True)
                 if action.get("curve") not in (2, 3):
                     raise ValueError("动作曲线须为 2 或 3")
                 target, typ = action.get("target"), action.get("type")
                 channel = {"enter":"alpha", "exit":"alpha", "fade":"alpha", "expr":"parts", "scale":"s2", "move":"xy", "nod":"xy", "depth":"z", "tilt":"r", "sway":"r", "swap":"body", "camera":"camera", "bg":"bg",
-                    "bgblur":"bgblur", "cg":"cg", "cgexit":"cg", "cgxf":"cgxf", "bgm":"bgm", "se":"se"}.get(typ)
+                    "bgblur":"bgblur", "particle":"particle", "cg":"cg", "cgexit":"cg", "cgxf":"cgxf", "bgm":"bgm", "se":"se"}.get(typ)
                 if channel is None:
                     self.issue("error", "unsupported_action", f"{typ} 尚未接入原生预检；保留 GUI 数据，不会省略动作", field="actions")
                     continue
@@ -786,6 +849,12 @@ class SceneBuilder:
             except (ValueError, KeyError, TypeError, AttributeError) as exc:
                 self.issue("error", "invalid_action", str(exc), field="actions")
         self.location = dict(local)
+        if kind == 'intro' or self.intro_active or any('introFrom' in a['p'] for a in valid):
+            if any(a['type'] not in {'camera', 'bg', 'bgm', 'se'} for a in valid):
+                raise ValueError('原作引言段暂支持背景、镜头及音乐音效；角色、CG 和其他动作请放在普通台词段。')
+            if any('introFrom' in a['p'] for a in valid) and any(
+                    a['type'] == 'bg' and a['dur'] > 0 for a in valid):
+                raise ValueError('持续镜头与换背景请放在遮盖内，背景使用直接切换，随后单独淡入。')
         for gesture in (a for a in valid if a['type'] == 'nod'):
             if kind not in {'line', 'wait'} or any(a is not gesture and a['target'] == gesture['target']
                     and a['type'] != 'expr' for a in valid):
@@ -806,7 +875,7 @@ class SceneBuilder:
         ordinary_geometry = bool(kind in {'line', 'wait', 'transition'} and valid
             and all((a['type'] in {'move', 'scale', 'depth', 'tilt', 'fade', 'expr', 'enter', 'exit', 'swap'}
                      and a['target'] in self.actors)
-                    or (a['type'] in {'camera', 'bg', 'bgblur'} and a['target'] in {'camera', 'stage'})
+                     or (a['type'] in {'camera', 'bg', 'bgblur', 'particle'} and a['target'] in {'camera', 'stage'})
                     or (a['type'] in {'bgm', 'se'} and a['target'] == 'audio') for a in valid))
         parallel_geometry = bool(self.native_export_target and
             (ordinary_geometry or any(a['type']=='swap' and a['dur']>0 for a in valid)))
@@ -831,6 +900,17 @@ class SceneBuilder:
             raise ValueError('换背景渐变与整幕转场共用一个通道，请只保留一种；转场拍内可直接换背景。')
         cg_actions = [a for a in valid if a["type"] in ("cg", "cgxf", "cgexit") or a["target"] == "cgview"]
         handled = set()
+        for action in [a for a in valid if a['type'] == 'particle']:
+            if kind not in {'line', 'wait'} or self.cg_state is not None or cg_actions:
+                raise ValueError('粒子动作请放在普通舞台的台词或等待节拍，CG 动作请另放一拍。')
+            if action['target'] != 'stage' or action['dur'] != 0 or action['curve'] != 2:
+                raise ValueError('粒子使用舞台对象、直接切换，不设置时长或曲线。')
+            self.check_fields(action['p'], ('op', 'preset', 'targetId'), '粒子参数')
+            p = action['p']
+            self.location = {**local, 'action_id': action['id']}
+            self.add('GuiParticle', dict(op=p.get('op'), preset=p.get('preset'), target_id=p.get('targetId')))
+            self.particle_state = (p['targetId'], p['preset']) if p['op'] == 'start' else None
+            handled.add(action['id'])
         # Audio registration precedes this beat's visual actions. It does not
         # get serialized behind a blocking CG exit just because of array order.
         for action in valid:
@@ -987,6 +1067,17 @@ class SceneBuilder:
                 if target == "camera":
                     if typ != "camera":
                         raise ValueError("镜头对象与动作类型不匹配")
+                    if 'introFrom' in p:
+                        if not self.native_export_target or kind not in {'intro', 'transition', 'wait'}:
+                            raise ValueError('跨页镜头用于原作引言、转场或等待节拍。')
+                        self.check_fields(p, ('cx', 'cy', 'zoom', 'introFrom'), '持续镜头参数')
+                        self.add(INTRO_CAMERA, {'from': p['introFrom'],
+                            'to': {k: p[k] for k in ('cx', 'cy', 'zoom')},
+                            'duration_ms': dur, 'curve': action['curve']})
+                        self.intro_active = True
+                        self.camera_changed = (p['cx'], p['cy'], p['zoom']) != (640, 360, 100)
+                        self.camera_state = (p['cx'], p['cy'], p['zoom'])
+                        continue
                     self.check_fields(p, ("cx", "cy", "zoom"), "镜头参数")
                     self.add("CameraShot", dict(center_x=rounded(numeric(p.get("cx"), 0, 1280, "取景 X")),
                         center_y=rounded(numeric(p.get("cy"), 0, 720, "取景 Y")),
@@ -1114,7 +1205,11 @@ class SceneBuilder:
             except (ValueError, KeyError, TypeError) as exc:
                 self.issue("error", "action_contract_rejected", str(exc), field="actions")
         self.location = dict(local)
-        if kind == "line":
+        if kind == 'intro':
+            self.add(INTRO_PAGE, dict(line_id=beat['id'], text=beat['text'],
+                native_presentation=beat['nativePresentation']))
+            self.intro_active = True
+        elif kind == "line":
             self.line(beat["id"], beat.get("speaker"), beat.get("text"), beat.get("voice"))
         elif kind == "choice":
             # Resolve same-beat fade exits BEFORE the selection gate. They are
@@ -1384,7 +1479,7 @@ class SceneBuilder:
             cg_state=self.cg_state, camera_changed=self.camera_changed,
             camera_state=self.camera_state, covered=self.covered,
             background_state=self.background_state, background_asset_id=self.background_asset_id,
-            background_blur_state=self.background_blur_state))
+            background_blur_state=self.background_blur_state, particle_state=self.particle_state))
 
     def story_effects(self, items):
         from .gui_story_logic import effects
@@ -1469,7 +1564,7 @@ class SceneBuilder:
             state = self.track_state()
             self.location = dict(branch_location)
             if completion == "merge" and joined is not None and self.merge_state(state) != self.merge_state(joined):
-                self.issue("error", "branch_merge_conflict", "这条轨道结束时的立绘、CG、背景或镜头与前一条不同；请明确恢复一致状态再接公共节拍，或分别结束场景。不会自动对齐或缩放角色。", field="merge")
+                self.issue("error", "branch_merge_conflict", "这条轨道结束时的立绘、CG、背景、镜头或粒子与前一条不同；请明确恢复一致状态再接公共节拍，或分别结束场景。不会自动对齐或缩放角色。", field="merge")
             if joined is None:
                 joined = state
         self.restore_track_state(joined if completion == "merge" else baseline)

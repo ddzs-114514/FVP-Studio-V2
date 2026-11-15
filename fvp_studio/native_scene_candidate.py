@@ -56,14 +56,17 @@ def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _canonical_sha256(value: Any) -> str:
-    payload = json.dumps(
+def _canonical_json(value: Any) -> str:
+    return json.dumps(
         value,
         ensure_ascii=False,
         separators=(",", ":"),
         sort_keys=True,
-    ).encode("utf-8")
-    return _sha256(payload)
+    )
+
+
+def _canonical_sha256(value: Any) -> str:
+    return _sha256(_canonical_json(value).encode("utf-8"))
 
 
 def _append_once(values: list[str], value: str) -> None:
@@ -191,7 +194,7 @@ def _validate_target_profile(
     if bool(profile.get("write_enabled")):
         raise NativeSceneCandidateError("自启写入的目标 profile 被拒绝")
     expected = build_native_target_profile_template(discovery)
-    if _canonical_sha256(_locked_profile_identity(profile)) != _canonical_sha256(
+    if _canonical_json(_locked_profile_identity(profile)) != _canonical_json(
         _locked_profile_identity(expected)
     ):
         raise NativeSceneCandidateError(
@@ -711,23 +714,37 @@ class MemoryDialogueProfile:
         }
         self._current_text_cache: dict[int, str] = {}
         self._runtime_search_spans: tuple[tuple[int, int, int], ...] | None = None
-        self.index_fingerprint = _canonical_sha256(
+        # Browsing a transition catalog does not consume the dialogue index
+        # identity. Keep its original immutable inputs, and hash only on demand.
+        self._index_fingerprint = None
+        self._index_identity = (
+            self.source_sha256, self.analysis_source_sha256, self.encoding, self.analysis_encoding,
+            tuple((int(record["slot_offset"]), str(record.get("original_text") or ""))
+                  for record in self.records),
+        )
+
+    @property
+    def index_fingerprint(self) -> str:
+        if self._index_fingerprint is not None:
+            return self._index_fingerprint
+        source, analysis, encoding, analysis_encoding, dialogues = self._index_identity
+        self._index_fingerprint = _canonical_sha256(
             {
-                "source_sha256": self.source_sha256,
-                "analysis_source_sha256": self.analysis_source_sha256,
-                "encoding": self.encoding,
-                "analysis_encoding": self.analysis_encoding,
+                "source_sha256": source,
+                "analysis_source_sha256": analysis,
+                "encoding": encoding,
+                "analysis_encoding": analysis_encoding,
                 "dialogues": [
                     {
-                        "slot_offset": int(record["slot_offset"]),
-                        "original_text_sha256": _sha256(
-                            str(record.get("original_text") or "").encode("utf-8")
-                        ),
+                        "slot_offset": offset,
+                        "original_text_sha256": _sha256(text.encode("utf-8")),
                     }
-                    for record in self.records
+                    for offset, text in dialogues
                 ],
             }
         )
+        self._index_identity = None
+        return self._index_fingerprint
 
     def compatibility_for(self, document: HcbDocument) -> dict[str, Any]:
         reasons: list[str] = []
@@ -979,6 +996,8 @@ def _memory_dialogue_profile(
         + ((0x02,) if abi.print_includes_wait else (0x02, 0x02))
     )
     for index in range(max(0, len(instructions) - len(expected) + 1)):
+        if instructions[index].opcode != expected[0]:
+            continue
         window = instructions[index : index + len(expected)]
         if tuple(item.opcode for item in window) != expected:
             continue

@@ -17,8 +17,8 @@ from .performance_workflow import digest
 from .hoshimemo_portrait_transaction import (SceneTransactionTarget, ValidatedSceneOutput,
     install_scene_transaction, _sha256_file)
 
-def _safe(path, *, file=False, independent=True):
-    """Reject links/reparse points before normalizing an explicit local path."""
+def _safe(path, *, file=False, independent=True, allow_missing=False):
+    """Reject links/reparse points; absent registered roots can be compared only."""
     raw = Path(path)
     if not raw.is_absolute() or str(raw).startswith(("\\\\", "//")) or "\x00" in str(raw):
         raise ValueError("须使用本机绝对路径，不接受相对路径或网络共享")
@@ -31,6 +31,8 @@ def _safe(path, *, file=False, independent=True):
         if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
             raise ValueError(f"路径包含符号链接或目录联接: {part}")
     if not raw.exists():
+        if allow_missing and not file:
+            return raw.resolve(strict=False)
         raise ValueError(f"路径不存在: {raw}")
     if file:
         info = raw.stat()

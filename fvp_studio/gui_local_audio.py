@@ -25,7 +25,12 @@ class GuiLocalAudio:
     def __init__(self, root, protected_roots=()):
         self.root = _safe(Path(root))
         for protected in protected_roots:
-            protected = Path(protected).resolve(strict=True)
+            try:
+                protected = Path(protected).resolve(strict=True)
+            except FileNotFoundError:
+                # An unavailable game must not block other sources at startup.
+                # Keep its intended directory protected even while it is absent.
+                protected = Path(protected).resolve(strict=False)
             if self.root == protected or self.root in protected.parents or protected in self.root.parents:
                 raise ValueError("本地声音库不能与游戏来源重叠。")
         self.lock = RLock()

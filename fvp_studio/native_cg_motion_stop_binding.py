@@ -87,6 +87,7 @@ class NativeCGMotionStopBinding:
         image, sections = _pe_sections(executable)
         self._executable = executable
         self.executable_sha256 = hashlib.sha256(executable).hexdigest()
+        self._executable_identity = (executable, self.executable_sha256)
         self._roles = {}
         ranges, primitive_maxima = [], set()
         for channel, row in channels.items():
@@ -119,7 +120,8 @@ class NativeCGMotionStopBinding:
         self.primitive_maximum = next(iter(primitive_maxima))
 
     def validate(self, channels, primitives):
-        if hashlib.sha256(self._executable).hexdigest() != self.executable_sha256:
+        if (self._executable != self._executable_identity[0]
+                or self.executable_sha256 != self._executable_identity[1]):
             raise ValueError("CG 动画停止的原生程序证据已经变化。")
         if (set(channels) != set(self._roles) or any(
                 row.get("stop") != self._roles[channel]["stop"]

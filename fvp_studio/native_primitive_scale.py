@@ -5,8 +5,8 @@ paired 16-bit stores and clamp branches establish the scale range. Addresses,
 scale bounds and storage fields are read from the current PE, not title names.
 """
 from __future__ import annotations
-
 from .engine_patterns import engine_pattern
+
 
 import hashlib
 import re

@@ -434,23 +434,23 @@ def _thaw_hzc_info(info: tuple[Any, ...]) -> dict[str, Any]:
     return dict(zip(_HZC_INFO_KEYS, info, strict=True))
 
 
-@lru_cache(maxsize=8)
 def _cached_bin_entry_table(
     archive_path: str,
     archive_size: int,
     archive_mtime_ns: int,
 ) -> tuple[tuple[int, int, str], ...]:
-    """Parse one immutable BIN directory table once per file version."""
-
-    del archive_size, archive_mtime_ns  # cache identity only
+    """Use the shared versioned BIN directory instead of a second cache."""
     archive = Path(archive_path)
     # Import locally to keep the resource adapter independent from the archive
     # writer during module initialisation.
     from .bin_archive import BinArchiveError, archive_entry_table_file
 
     try:
+        stat = archive.stat()
+        if (stat.st_size, stat.st_mtime_ns) != (archive_size, archive_mtime_ns):
+            raise ResourceBuildError("BIN 目录版本在读取期间变化")
         return archive_entry_table_file(archive)
-    except BinArchiveError as exc:
+    except (BinArchiveError, OSError) as exc:
         raise ResourceBuildError(str(exc)) from exc
 
 

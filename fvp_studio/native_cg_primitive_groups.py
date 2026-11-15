@@ -59,6 +59,7 @@ class NativeCGPrimitiveGroups:
             raise ValueError('CG 原生分组需要目标自身的程序。')
         self.executable = executable
         self.executable_sha256 = hashlib.sha256(executable).hexdigest()
+        self._executable_identity = (executable, self.executable_sha256)
         image,sections = _pe_sections(executable)
         registrations = {n:_registration(executable,image,sections,n,a)
                          for n,a in (('PrimGroupIn',2),('PrimGroupOut',1))}
@@ -137,13 +138,13 @@ class NativeCGPrimitiveGroups:
 
     def validate(self,executable=None):
         raw = self.executable if executable is None else executable
-        if hashlib.sha256(raw).hexdigest()!=self.executable_sha256:
+        if (raw != self._executable_identity[0]
+                or self.executable_sha256 != self._executable_identity[1]):
             raise ValueError('CG 原生分组不是同一份程序。')
         if self._report!=self._initial_report:
             raise ValueError('CG 原生分组布局证据已经变化。')
-        for row in self._report['source_windows'].values():
-            if hashlib.sha256(raw[row['offset']:row['offset']+row['length']]).hexdigest()!=row['sha256']:
-                raise ValueError('CG 原生分组函数证据已经变化。')
+        # The complete immutable executable and its bound report match; each
+        # recorded window is therefore already covered by the byte comparison.
 
     def validate_pair(self,child,parent):
         self.validate()

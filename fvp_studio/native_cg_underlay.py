@@ -57,7 +57,7 @@ class NativeCGUnderlay:
             raise ValueError("CG 舞台交接需要当前目标已等待完成的原生镜头。")
         # Exact source dependencies, including the reset helper/delegate, are
         # checked again. A cached camera object is not a permission bypass.
-        camera.closure.compile_snapshot(context.document)
+        camera.closure.validate_snapshot_source(context.document)
         self.camera = camera
         self.camera_reset_closure = NativeScriptStateClosure(context.document, context.analysis_document,
             (camera.reset_address,), runtime_context=context)
@@ -109,7 +109,7 @@ class NativeCGUnderlay:
             self.background_reload.binding._validate()
         if self.camera.pending or tuple(self.camera.current) != self.camera_state:
             raise ValueError("CG 交接后镜头状态已改变，需要重新捕获当前舞台。")
-        self.camera.closure.compile_snapshot(presentation.source)
+        self.camera.closure.validate_snapshot_source(presentation.source)
         for address in self.camera.closure.dependencies:
             span = self.layers.spans[address]
             if any(i.dirty or i.warning or not i.known for i in span.instructions):

@@ -27,6 +27,7 @@ from .native_screen_transition import NativeScreenTransition, METHODS as SCREEN_
 from .native_scene_choice_tracks import bind_scene_menu, BRANCH_KINDS as CHOICE_BRANCH_KINDS
 from .native_scene_choice_structure import MAX_NESTING
 from .gui_target_selection import select_source, entry_choices, validate_options
+from .native_read_session import native_read_session
 
 
 SCHEMA = "fvp-gui-export-target/1"
@@ -195,13 +196,16 @@ class NativeExportTargetCatalog:
             return report
 
     @staticmethod
+    @native_read_session()
     def _inspect(source):
+        from .gui_local_portrait import capability as local_portrait_capability
         report = dict(ok=True, schema=SCHEMA, source=source.id, name=source.name, scope=SCOPE,
             status="unavailable", allowed_features=[], native_motion_channels=[],
             native_raw_motion_channels=[], rotation_degrees_supported=False,
             camera=dict(supported=False, source_size_rule_changed=False, runtime_verified=False),
             background_blur=dict(supported=False, native_preblurred_image=True,
                 portraits_compatible=False, supported_actor_counts=[], runtime_verified=False),
+            particle=dict(schema='fvp-native-particles/1', supported=False, runtime_verified=False),
             screen_transition=dict(supported=False, methods=[], portraits_compatible=False,
                 supported_actor_counts=[], runtime_verified=False),
             choices=dict(supported=False, maximum_options=0, nested_choices=False,
@@ -218,6 +222,7 @@ class NativeExportTargetCatalog:
                 same_target_files_only=True,registered_source_import=False,external_transcoding=False,
                 runtime_verified=False),
             portrait=dict(supported=False, capacity=0, expression_default_ms=200,
+                local_png=local_portrait_capability(),
                 body_swap_blend=False, body_swap_duration_control=False,
                 body_swap_alpha_fusion=dict(supported=False,duration_policy='max',
                     actions=['fade','enter_fade','exit_fade'],event_field='target_alpha',runtime_verified=False),
@@ -252,6 +257,7 @@ class NativeExportTargetCatalog:
             report.update(code="native_target_unavailable", message="此版本的原生输出入口尚未接通。")
             return report
         context = target.context
+        report['portrait']['local_png'] = local_portrait_capability(target)
         report.update(status="bound", target_id=context.target_id,
                       encoding_confirmed=target.encoding_confirmed,
                       allowed_features=["native_speech", "wait"])
@@ -343,6 +349,21 @@ class NativeExportTargetCatalog:
                 zoom_range=camera_report["zoom_range"])
         except (ValueError, KeyError):
             report["camera"]["message"] = "此版本的原生镜头运动尚未接通。"
+        report['intro'] = dict(supported=False)
+        try:
+            from .native_scene_intro import NativeSceneIntro
+            from .gui_intro_program import MAX_CAMERA_MS
+            binding = NativeSceneIntro(target, bytearray())
+            report['intro'].update(supported=True, presentation='original',
+                project_field='nativePresentation', native_text_speed_values=[None, 4000],
+                native_text_speed_is_milliseconds=False, preview_style_equivalent=False,
+                continuous_camera=bool(camera and camera.report()['continuous_supported']),
+                continuous_camera_max_ms=MAX_CAMERA_MS,
+                continuous_camera_exit='apply_authored_endpoint', local_choice_tracks=False,
+                requires_paired_scene_state=True, runtime_verified=False)
+            report['allowed_features'].append('intro')
+        except (ValueError, KeyError) as exc:
+            report['intro']['message'] = str(exc)
         if record:
             routes = {record["resource_namespace"].rstrip("/\\").casefold() + ".bin": None}
             try:
@@ -584,6 +605,17 @@ class NativeExportTargetCatalog:
                 report["limitations"].append("多场景已接变量、条件、循环及已匹配的 CG 和选项；声音按目标能力开放，存读档与回溯尚未实机确认。")
             except (ValueError, KeyError, OSError) as exc:
                 report["chapter_message"] = str(exc)
+        try:
+            from .native_particles import NativeParticles
+            if not paired_audio_state:
+                NativeSceneState(target)
+            particle = NativeParticles(target)
+            report['particle'] = particle.report()
+            report['allowed_features'].append('particle')
+            if report['choices']['supported']:
+                report['choices']['branch_events'] = sorted(set(report['choices']['branch_events']) | {'GuiParticle'})
+        except (ValueError, KeyError, OSError) as exc:
+            report['particle']['message'] = str(exc)
         try:
             from .native_audio import NativeAudioBackend
             audio = NativeAudioBackend(context)

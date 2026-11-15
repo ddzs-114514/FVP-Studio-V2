@@ -100,6 +100,10 @@ class ExportRuntime(PreflightRuntime):
             streamed_target_pack=True,
             runtime_verified=False)
         generic = result['scene_export_contract']['generic_targets']
+        generic['features'].append('particle')
+        generic['particle'] = dict(schema='fvp-native-particles/1', supported=True,
+            operations=['start', 'stop'], maximum_active_presets=1, duration_ms=0,
+            target_info_required=True, new_test_copy_only=True, runtime_verified=False)
         from .gui_actor_sway import contract as sway_contract
         generic['portrait_sway'] = sway_contract()
         from .gui_actor_nod import contract as nod_contract

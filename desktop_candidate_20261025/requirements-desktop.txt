@@ -1,0 +1,7 @@
+# FVP Studio 桌面候选版（编辑、跨场景试演、另存为新文件）
+# Python 3.10+；请自行创建本文件夹的 .venv 并显式安装本文件。
+# 启动 BAT 不会自动下载或安装依赖，也不包含开发者的 .venv。
+PySide6-Essentials==6.12.0
+shiboken6==6.12.0
+# Qt Multimedia：试演里在舞台上放映 OP 影片。没有它时其他功能照常，只是影片不能放映。
+PySide6-Addons==6.12.0

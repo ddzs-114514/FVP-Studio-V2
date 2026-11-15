@@ -206,7 +206,13 @@ class NativePortraitScene:
         self.loader.base = len(self.source.original_bytes) + len(self.output) - len(self.loader.code)
 
     def runtime_arguments(self):
-        runtime = [min(self.loader.form_suffixes), *([None] * (self.loader._layout.runtime_count - 1))]
+        # Negative resource forms can bypass the native stage-group branch.
+        # In Hoshi, form -1 loads LL successfully but leaves its primitive
+        # unparented with the ordinary Nil layer arguments. Use the target's
+        # normal form; our explicit geometry still preserves the full bitmap.
+        if 0 not in self.loader.form_suffixes:
+            raise ValueError("目标立绘缺少普通舞台形态，无法确认原生分组。")
+        runtime = [0, *([None] * (self.loader._layout.runtime_count - 1))]
         if len(runtime) == 10:
             runtime[-1] = 0
         return runtime

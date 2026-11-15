@@ -9,12 +9,18 @@ from .gui_sound_server import GuiSoundHandler, GuiSoundServer, SoundRuntime
 
 
 class CinematicRuntime(SoundRuntime):
-    def __init__(self,sources,audio_root):
+    def __init__(self,sources,audio_root,portrait_root=None):
         super().__init__(sources,audio_root)
         self.cinematics=GuiCinematics(self)
+        from .gui_local_portrait import LocalPortraitBank
+        self.local_portraits=LocalPortraitBank(portrait_root or Path(audio_root).parent/'local_portrait_bank',
+            (source.root for source in self.sources.values()))
 
     def health(self):
         result=super().health()
+        from .gui_local_portrait import contract as local_portrait_contract
+        result['local_portrait_contract']=local_portrait_contract()
+        result['capabilities']['local_portrait_import']=True
         result['capabilities'].update(movie_catalog=True,movie_info=True,movie_file=True,
             cinematic_native_export=False)
         result['cinematic_contract']=dict(schema='fvp-gui-cinematics/1',native_export=False,
@@ -25,6 +31,11 @@ class CinematicRuntime(SoundRuntime):
 
 
 class CinematicHandler(GuiSoundHandler):
+    def do_POST(self):
+        from .gui_local_portrait_http import handle_post
+        if not handle_post(self):
+            return super().do_POST()
+
     def do_GET(self):
         url=urlsplit(self.path)
         route=url.path.removeprefix(API_ROOT)
@@ -91,11 +102,12 @@ def main():
     for name in ('sources','html','output-root','audio-root'):
         parser.add_argument('--'+name,type=Path,required=True)
     parser.add_argument('--port',type=int,default=18816)
+    parser.add_argument('--portrait-root',type=Path)
     options=parser.parse_args()
     if not 1024<=options.port<=65535:
         parser.error('port must be between 1024 and 65535')
     server=CinematicServer(('127.0.0.1',options.port),
-        CinematicRuntime(load_sources(options.sources),options.audio_root),options.html,options.output_root)
+        CinematicRuntime(load_sources(options.sources),options.audio_root,options.portrait_root),options.html,options.output_root)
     print(f'GUI_CINEMATIC_READY http://127.0.0.1:{options.port}/fvp_story_studio_prototype.html',flush=True)
     try:
         server.serve_forever()

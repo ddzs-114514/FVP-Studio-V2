@@ -425,7 +425,16 @@ class HcbDocument:
 
     @property
     def source_sha256(self) -> str:
-        return hashlib.sha256(self.original_bytes).hexdigest()
+        source = self.original_bytes
+        # Parsed source bytes are immutable. Replacing the source invalidates
+        # the digest by identity; edits still retain their original identity.
+        cached = getattr(self, '_source_digest', None)
+        if isinstance(source, bytes) and cached is not None and cached[0] is source:
+            return cached[1]
+        digest = hashlib.sha256(source).hexdigest()
+        if isinstance(source, bytes):
+            self._source_digest = (source, digest)
+        return digest
 
     def summary(self) -> dict[str, Any]:
         # A malformed/foreign HCB can produce tens of thousands of warnings.
@@ -578,6 +587,15 @@ class HcbDocument:
         return self.find_with_index(offset)[1]
 
     def find_with_index(self, offset: int) -> tuple[int, Instruction]:
+        from .native_read_session import native_read_is_active
+        order = getattr(self, '_parsed_instruction_order', None)
+        if (native_read_is_active(self) and order is not None
+                and order[0] is self.instructions and order[1] == len(self.instructions)):
+            from bisect import bisect_left
+            index = bisect_left(self.instructions, offset, key=lambda item: item.offset)
+            if index < len(self.instructions) and self.instructions[index].offset == offset:
+                return index, self.instructions[index]
+            raise HcbError(f"instruction 0x{offset:X} not found")
         for index, item in enumerate(self.instructions):
             if item.offset == offset:
                 return index, item
@@ -1444,7 +1462,9 @@ def parse_bytes(data: bytes, encoding: str = "sjis", path: Path | None = None) -
         start = pos
         opcode = data[pos]
         pos += 1
-        mnemonic = OPCODE_NAMES.get(opcode, f"unknown_0x{opcode:02X}")
+        mnemonic = OPCODE_NAMES.get(opcode)
+        if mnemonic is None:
+            mnemonic = f"unknown_0x{opcode:02X}"
         if opcode == 0x0E:
             _need(data, pos, 1, sysdesc_offset, "push_string length")
             length = data[pos]
@@ -1478,13 +1498,15 @@ def parse_bytes(data: bytes, encoding: str = "sjis", path: Path | None = None) -
         instructions.append(Instruction(start, opcode, mnemonic, operands, data[start:pos]))
 
     document = HcbDocument(path, normalize_encoding(encoding), header, instructions, data, warnings)
+    document._parsed_instruction_order = (instructions, len(instructions))
     # ThreadStart receives a function pointer as push_i32 immediately before the syscall.
+    syscall_names = document.syscall_names
     for index, item in enumerate(document.instructions[:-1]):
         following = document.instructions[index + 1]
         if (
             item.opcode == 0x0A
             and following.opcode == 0x03
-            and document.syscall_names.get(int(following.operands.get("id", -1)), "")
+            and syscall_names.get(int(following.operands.get("id", -1)), "")
             == "ThreadStart"
         ):
             item.address_role = "thread_start_function_pointer"

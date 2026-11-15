@@ -19,7 +19,7 @@ from .portrait_emitter import _encode_push
 
 KINDS = GUI_KINDS | CHOICE_KINDS
 BRANCH_KINDS = {"Text", "Speech", "Wait", "Action", "GuiActorMove", "GuiActorSlide", "CameraShot",
-                "Portrait", "Hide", "GuiActorSwap", "GuiActorPoseSet", "GuiActorSwayStart", "GuiActorSwayStop", "GuiActorNod", "Background", "GuiBackgroundChange", "GuiBackgroundBlur", "Transition"}
+                "Portrait", "Hide", "GuiActorSwap", "GuiActorPoseSet", "GuiActorSwayStart", "GuiActorSwayStop", "GuiActorNod", "Background", "GuiBackgroundChange", "GuiBackgroundBlur", "GuiParticle", "Transition"}
 
 
 def bind_scene_menu(context):
@@ -32,11 +32,12 @@ def bind_scene_menu(context):
 
 class NativeSceneChoiceTracks:
     def __init__(self, target, events, output, *, portraits=None, camera=None, blur=None, screen=None, cg=None,
-                 scene_state=None, scene_end_indexes=(), story_effects=False, audio=None):
+                 scene_state=None, scene_end_indexes=(), story_effects=False, audio=None, particles=None):
         # This is structural validation. The menu uses the TARGET's encoding
         # and dialogue uses its text bridge; neither inherits Hoshi's GBK check.
         self.branch_kinds = BRANCH_KINDS | (cg.branch_kinds if cg is not None else set())
         self.audio = audio
+        self.particles = particles
         if audio is not None:
             from .native_audio_program import NativeAudioProgram, KINDS as AUDIO_KINDS
             if not isinstance(audio, NativeAudioProgram) or audio.target is not target or audio.output is not output:
@@ -85,7 +86,8 @@ class NativeSceneChoiceTracks:
                     camera=deepcopy(self.camera.current) if self.camera else None,
                     background=deepcopy(self.background),
                     blur=self.blur.state() if self.blur else None,
-                    screen=self.screen.state() if self.screen else None)
+                    screen=self.screen.state() if self.screen else None,
+                    particles=self.particles.state() if self.particles else None)
         if self.cg is not None:
             state["cg"] = self.cg.state()
         return state
@@ -109,6 +111,8 @@ class NativeSceneChoiceTracks:
             self.blur.restore_compiler_state(state["blur"])
         if self.screen:
             self.screen.restore_compiler_state(state["screen"])
+        if self.particles:
+            self.particles.restore_compiler_state(state['particles'])
         if self.cg is not None:
             self.cg.restore_compiler_state(state["cg"])
 
@@ -125,7 +129,7 @@ class NativeSceneChoiceTracks:
         state = self.state()
         if (block["completion"] == "merge" and block["end_state"] is not None
                 and state != block["end_state"]):
-            raise ValueError("选项分支接入公共节拍前，立绘、背景、CG、镜头和黑白场状态须一致；不会自动换素材、改表情、坐标或大小。")
+            raise ValueError("选项分支接入公共节拍前，立绘、背景、CG、镜头、粒子和黑白场状态须一致；不会自动换素材、改表情、坐标或大小。")
         block["end_state"] = state
         block["report"]["branches"][-1]["byte_end"] = len(self.output)
         block["ends"].append(len(self.output))
@@ -180,6 +184,8 @@ class NativeSceneChoiceTracks:
                 # snapshot is consumed. Its shared alpha controller must not
                 # overwrite the scene's authored manual strength.
                 self.blur.reassert()
+            if self.particles:
+                self.particles.reassert()
             block["report"]["branches"].append(dict(option_index=block["case"],
                 track_id=event.get("track_id"), byte_start=len(self.output)))
         else:

@@ -1,6 +1,7 @@
 """Persisted scene-exit transitions, independent of a game's addresses/palette."""
 from copy import deepcopy
 import re
+from .native_read_session import native_read_session
 
 SCHEMA = "fvp-gui-chapter-transition/1"
 METHODS = ("cut", "black", "white", "dissolve", "mask")
@@ -38,6 +39,7 @@ class ChapterTransitionCatalog:
         from threading import RLock
         self.runtime, self.cache, self.lock = runtime, {}, RLock()
 
+    @native_read_session()
     def binding(self, source_id, **options):
         from .gui_target_selection import select_source, validate_options
         from .gui_export_targets import NativeExportTargetCatalog

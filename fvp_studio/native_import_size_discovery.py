@@ -7,8 +7,8 @@ Missing/ambiguous code shapes fail closed. Legacy implicit RS requires a
 separate native initializer proof, never the modern engine's assumed value.
 """
 from __future__ import annotations
-
 from .engine_patterns import engine_pattern
+
 
 from dataclasses import dataclass
 import hashlib

@@ -12,7 +12,7 @@ import re
 import struct
 
 from .native_cg_dialogue_guard import _direct_argument
-from .native_cg_thread_handoff import NativeCGThreadHandoff, _instruction_signature, _next_binding
+from .native_cg_thread_handoff import NativeCGThreadHandoff, _instruction_signature, _instruction_matches, _next_binding
 from .native_import_size_discovery import _pe_sections
 from .native_legacy_size_discovery import _function, _relocated
 from .native_rotation_degrees import _registration
@@ -109,6 +109,7 @@ class NativeCGThreadSlots:
         self.spans, self.table = handoff.spans, dict(handoff.table)
         self.source = handoff.source
         self.controls, self.used, self.signatures = [], {0}, {}
+        self._signature_positions = {}
         for span in self.spans.values():
             for n,ins in enumerate(span.instructions):
                 if ins.mnemonic != "syscall":
@@ -134,6 +135,9 @@ class NativeCGThreadSlots:
                                 or handoff.source_bytes[item.offset:item.offset+item.size] != item.raw):
                             raise ValueError("原生线程控制位置已经变化。")
                         self.signatures[item.offset] = _instruction_signature(item)
+                        position = n if item is ins else next(
+                            i for i in range(n - 1, -1, -1) if span.instructions[i] is item)
+                        self._signature_positions[item.offset] = (span.start, position)
         if self.controls and self.table.get("ThreadExit", (None,None))[1] != 1:
             raise ValueError("自制线程清理缺少本目标的单参数原生退出入口。")
         next_binding = (handoff.next_binding or _next_binding(handoff.executable)) if self.controls else None
@@ -174,11 +178,14 @@ class NativeCGThreadSlots:
         if (len(self.owned_slots) != len(self.mapping) + len(self.private_mapping)
                 or any(s not in self.available for s in self.owned_slots)):
             raise ValueError("自制线程覆盖了另一个线程位置。")
-        for span in self.spans.values():
-            for ins in span.instructions:
-                if ins.offset in self.signatures and (ins.dirty or ins.warning
-                        or _instruction_signature(ins) != self.signatures[ins.offset]):
-                    raise ValueError("原生线程编号的指令证据已经变化。")
+        for offset, signature in self.signatures.items():
+            position = self._signature_positions.get(offset)
+            span = self.spans.get(position[0]) if position is not None else None
+            ins = (span.instructions[position[1]] if span is not None
+                   and 0 <= position[1] < len(span.instructions) else None)
+            if (ins is None or ins.offset != offset or ins.dirty or ins.warning
+                    or not _instruction_matches(ins, signature)):
+                raise ValueError("原生线程编号的指令证据已经变化。")
 
     def review(self, roots, suppressed=()):
         self.validate()

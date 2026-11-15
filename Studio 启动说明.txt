@@ -1,0 +1,31 @@
+FVP Studio 简单启动
+
+1. 第一次使用：安装 Python 3.10 或更新版本（包含 Tcl/Tk，安装时勾选添加到 PATH）。
+   若尚未安装依赖，在本文件夹打开终端，运行：
+   python -m pip install -r requirements.txt
+
+2. 双击「启动 Studio.bat」。
+   选择游戏实际安装目录（包含 graph_bs.bin 或 graph.bin）。
+   名称可以不填，点「保存并启动」。不必填写 ID，也不必手改 JSON。
+
+3. 以后双击同一个 BAT，会读取已保存的目录并打开现有 Studio 编辑器。
+   启动小窗口会最小化；要加第二款游戏，从任务栏打开该窗口，点「管理游戏」。
+   运行中修改目录只保存，下次启动生效，不刷新正在编辑的页面。
+
+4. 退出前先在编辑器保存工程，再在启动窗口点「关闭 Studio」。
+   同时双击两次只复用这套启动器自己的后台；不会停止其他旧后台。
+
+设置保存在本目录 user_data/sources.json；上次设置在 sources.previous.json。
+导出记录在 user_data/exports，测试游戏副本在 user_data/test_copies，音频在 user_data/audio。
+启动失败可查看 user_data/launcher.log。移除游戏登记不会删除游戏文件。
+移动整个 Studio 文件夹时请保留 user_data，游戏目录变化后在「管理游戏」里改路径。
+
+桌面版：先按上面的步骤启动服务，再双击 desktop_candidate_20261025 内的「启动桌面候选版.bat」。
+桌面使用该目录自己的 .venv 和 requirements-desktop.txt；未指定端口时会核对并连接本安装的启动器服务，找不到时沿用18826。
+含本地 PNG 立绘、原生引言的工程请用桌面版，当前网页未接入这些编辑链路。原生导出以目标能力检查结果为准。
+试演发声（包括 WAV）需要后端能找到 ffmpeg；单段 WAV 试听沿用直读方式。缺少 ffmpeg 时仍可编辑和看静态预览。
+桌面具体操作与快捷键见「使用说明.txt」（F1）。首次保存另存，之后 Ctrl+S 更新本次另存文件；原工程文件继续受保护。
+
+发布版补充：先按根 README 显式安装桌面 .venv 及 requirements-desktop.txt。
+原生识别/导出需要本机私有精确绑定；启动器登记不能代替绑定。
+私人配置、user_data、原作、工程和生成副本均不得提交。

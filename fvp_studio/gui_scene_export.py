@@ -66,8 +66,11 @@ def export_snapshot(request):
     try:
         object_only(request, "请求")
         required = {"schema", "request_id", "scene_id", "document"}
-        if not required.issubset(request) or set(request) - required - {"target_encoding", CHECKPOINT_FIELD, *FILE_OPTIONS}:
+        if not required.issubset(request) or set(request) - required - {"target_encoding", CHECKPOINT_FIELD, *FILE_OPTIONS, "local_portrait_bindings"}:
             raise ValueError("生成请求缺少内容或包含未允许的选项")
+        if "local_portrait_bindings" in request:
+            from .gui_local_portrait import validate_bindings
+            validate_bindings(request["local_portrait_bindings"])
         checkpoint_enabled(request)
         if request["schema"] != REQUEST_SCHEMA:
             raise ValueError("生成请求格式不支持")
@@ -261,7 +264,9 @@ class SceneExporter:
         self.runtime = runtime
         self.output_root, self.test_parent = _safe(Path(output_root)), _safe(Path(test_parent))
         for source in runtime.sources.values():
-            root = _safe(source.root)
+            # A disconnected game must not prevent other sources from loading.
+            # Its registered path still participates in output overlap checks.
+            root = _safe(source.root, allow_missing=True)
             for destination in (self.output_root, self.test_parent):
                 if destination == root or root in destination.parents or destination in root.parents:
                     raise ValueError("输出目录不能与任何已登记游戏来源重叠")
@@ -499,7 +504,7 @@ class SceneExporter:
         has_movie = isinstance(beats, list) and any(isinstance(b, dict) and b.get('kind') == 'movie' for b in beats)
         has_opening_cg = isinstance(scene.get('setup'), dict) and scene['setup'].get('cg') is not None
         from .gui_native_feature_routing import needs_native_gestures_or_cg_transition
-        if project['source'] != 'hoshi' or has_movie or has_opening_cg or needs_native_gestures_or_cg_transition(scene):
+        if project['source'] != 'hoshi' or has_movie or has_opening_cg or needs_native_gestures_or_cg_transition(scene, project):
             if self.scope != SCOPE:
                 raise ExportError("unsupported_target", "影片请使用独立 OP 场景输出；章节影片尚未接通。" if has_movie
                                   else "其他游戏目前只接当前场景输出，章节输出尚未接通。")
@@ -560,11 +565,11 @@ class ExportJobs:
                 job_id, known = self.requests[rid]
                 if known != identity:
                     raise GuiRuntimeError("request_conflict", "同一次生成请求的内容不一致；没有重复生成。", 409)
+                if job_id not in self.jobs:
+                    raise GuiRuntimeError("job_expired", "这次较早的生成记录已收起，生成文件仍保留；请查看原结果，或重新发起一次新的生成。", 410)
                 return self.wrap(self.jobs[job_id])
             if any(j["status"] in ("queued", "running") for j in self.jobs.values()):
                 raise GuiRuntimeError("busy", "已有测试副本正在生成，请等它完成。", 409)
-            if len(self.jobs) >= MAX_JOBS:
-                raise GuiRuntimeError("session_full", "本次服务的生成记录已满，请先保留现有结果。", 503)
             job_id = secrets.token_hex(16)
             job = dict(id=job_id, request_id=rid, **self.job_metadata(snapshot),
                 document_sha256=checksum(snapshot["document"]),
@@ -572,10 +577,28 @@ class ExportJobs:
                 output=None, error=None, started_at=now(), finished_at=None)
             if not self.worker_gate.acquire(blocking=False):
                 raise GuiRuntimeError("busy", "已有测试副本正在生成，请等它完成。", 409)
+            retained = ()
+            try:
+                if snapshot.get("local_portrait_bindings"):
+                    bank = getattr(self.exporter.runtime, "local_portraits", None)
+                    if bank is None:
+                        raise GuiRuntimeError("local_portrait_unavailable", "当前服务尚未接通本地 PNG 立绘库。")
+                    retained = bank.retain_bindings(snapshot["local_portrait_bindings"])
+            except Exception:
+                self.worker_gate.release()
+                raise
+            # Bound detailed history, not the number of exports in a session.
+            # Keep compact request identities so a late retry cannot accidentally
+            # generate a second copy after its detailed record has been retired.
+            for old_id, old_job in list(self.jobs.items()):
+                if len(self.jobs) < MAX_JOBS:
+                    break
+                if old_job["status"] in ("completed", "failed"):
+                    del self.jobs[old_id]
             self.jobs[job_id] = job
             self.requests[rid] = job_id, identity
             self.latest = job_id
-            thread = Thread(target=self._run, args=(job_id, snapshot), daemon=True)
+            thread = Thread(target=self._run, args=(job_id, snapshot, retained), daemon=True)
             try:
                 thread.start()
             except Exception:
@@ -589,7 +612,8 @@ class ExportJobs:
             self.jobs[job_id].update(status="running", stage=stage, message=message)
             self.jobs[job_id].update(fields)
 
-    def _run(self, job_id, request):
+    def _run(self, job_id, request, retained=()):
+        # Keep prepared PNG archives alive through compile, publish and install.
         def progress(stage, message, **fields):
             self.update(job_id, stage, message, **fields)
         try:

@@ -133,7 +133,7 @@ class NativeMovieBinding:
         return paths, skips[0][0], skips[0][1], ins[ready_n-1].offset, setup[0].operands['value']
 
     def validate(self):
-        self.closure.compile_snapshot(self.source)
+        self.closure.validate_snapshot_source(self.source)
         if self.source.original_bytes[self.span.start:self.span.end] != self.analysis.original_bytes[self.span.start:self.span.end]:
             raise ValueError('影片原生函数证据已改变。')
 

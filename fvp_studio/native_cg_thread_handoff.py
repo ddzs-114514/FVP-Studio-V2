@@ -32,6 +32,13 @@ def _instruction_signature(item):
     return (item.offset, item.opcode, item.mnemonic, deepcopy(item.operands), item.raw, item.address_role)
 
 
+def _instruction_matches(item, signature):
+    # Snapshot operands once at binding. Validation compares live operands to
+    # that frozen copy; making another deep copy adds no drift detection.
+    return (item.offset, item.opcode, item.mnemonic, item.operands,
+            item.raw, item.address_role) == signature
+
+
 def _header_signature(document):
     h = document.header
     return (h.sysdesc_offset, h.entry_point, h.non_volatile_globals, h.volatile_globals,
@@ -120,6 +127,7 @@ class NativeCGThreadHandoff:
         if len(self.table) != len(self.source.header.syscalls):
             raise ValueError("CG 线程交接的原生系统调用名重复。")
         self.starts = []
+        self._start_positions = {}
         if "ThreadStart" in self.table:
             if self.table["ThreadStart"][1] != 2:
                 raise ValueError("CG 线程启动参数未绑定。")
@@ -139,6 +147,7 @@ class NativeCGThreadHandoff:
                             raise ValueError("CG 原生线程启动指令已经变化。")
                     self.starts.append(dict(function=span.start, offset=pointer.offset,
                         callback=pointer.operands["value"], expected=pointer.raw))
+                    self._start_positions[(span.start, pointer.offset)] = n - 1
         self.roots = frozenset(s["callback"] for s in self.starts)
         self.next_binding = _next_binding(self.executable) if self.roots else None
         if self.roots and self.table.get("ThreadNext", (None,None))[1] != 0:
@@ -194,15 +203,17 @@ class NativeCGThreadHandoff:
                 or self.flag_slot != (self.total_globals if self.roots else None)):
             raise ValueError("CG 线程交接的原生变量或调用表已经变化。")
         if self.closure:
-            self.closure.compile_snapshot(self.analysis)
+            self.closure.validate_snapshot_source(self.analysis)
         for address in self.reachable:
             for item in self.spans[address].instructions:
                 if (item.dirty or item.warning or not item.known
-                        or _instruction_signature(item) != self.instruction_signatures[item.offset]):
+                        or not _instruction_matches(item, self.instruction_signatures[item.offset])):
                     raise ValueError("CG 原生线程回调的指令证据已经变化。")
         for row in self.starts:
-            ins = next((i for i in self.spans[row["function"]].instructions if i.offset == row["offset"]), None)
-            if (ins is None or ins.dirty or ins.warning or ins.raw != row["expected"]
+            body = self.spans[row["function"]].instructions
+            position = self._start_positions.get((row["function"], row["offset"]))
+            ins = body[position] if position is not None and 0 <= position < len(body) else None
+            if (ins is None or ins.offset != row["offset"] or ins.dirty or ins.warning or ins.raw != row["expected"]
                     or ins.operands["value"] != row["callback"]):
                 raise ValueError("CG 线程回调入口已经变化。")
 

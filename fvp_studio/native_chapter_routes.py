@@ -37,6 +37,7 @@ class NativeChapterRoutes(NativeSceneChoiceTracks):
             self.active, self.choices, self.parents = None, [], []
             self.portraits, self.camera, self.blur, self.screen = (
                 components.get(k) for k in ("portraits", "camera", "blur", "screen"))
+            self.particles = components.get('particles')
         if self.screen is None or self.thread_owner is None:
             raise ValueError("场景路由需要当前目标配对的转场和状态恢复接口。")
         self.boundary_ms = boundary_ms
@@ -107,6 +108,8 @@ class NativeChapterRoutes(NativeSceneChoiceTracks):
                 self.portraits.emit(dict(kind="Hide", actor=actor))
         if self.blur:
             self.blur.clear()
+        if self.particles:
+            self.particles.clear()
         if self.camera:
             self.camera.finish()
         self.thread_owner.cleanup_owned_threads(reason="chapter_selected_scene_exit")
@@ -165,6 +168,8 @@ class NativeChapterRoutes(NativeSceneChoiceTracks):
                 self.output.extend(self.menu.snapshot["restore"])
                 if self.blur:
                     self.blur.reassert()
+                if self.particles:
+                    self.particles.reassert()
                 for item in option.get("effects", []):
                     if self.story_bank is None:
                         raise ValueError("选项赋值缺少本章节的剧情变量。")

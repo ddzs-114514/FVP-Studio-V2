@@ -128,8 +128,8 @@ class NativePortraitSwapApply:
                 or (self.loader.catalog.apply_target, self.loader.catalog.apply_count)
                 != (self.root, self.root_count)):
             raise NativePortraitAcceptanceError("换装角色槽或原生提交入口已改变。")
-        self.closure.compile_snapshot(document)
-        self.alpha_closure.compile_snapshot(document)
+        self.closure.validate_snapshot_source(document)
+        self.alpha_closure.validate_snapshot_source(document)
         for address in self.alpha_closure.dependencies:
             if any(i.dirty or i.warning or not i.known
                     or (i.mnemonic, i.operands, i.raw) != self._alpha_instructions[i.offset]

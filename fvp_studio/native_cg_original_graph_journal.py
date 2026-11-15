@@ -12,7 +12,8 @@ import struct
 
 from .hoshimemo_scene_hook import _call, _push_global, _pop_global
 from .native_cg_snapshot_storage import NativeCGSnapshotStorage
-from .native_cg_thread_handoff import NativeCGThreadHandoff, _instruction_signature
+from .native_cg_thread_handoff import NativeCGThreadHandoff, _instruction_signature, _instruction_matches
+from .native_read_session import instruction_offsets
 from .native_portrait_dialogue import _translated_literal_stub, _terminated_padded_literal
 from .portrait_emitter import _encode_push
 
@@ -48,10 +49,10 @@ class NativeCGOriginalGraphJournal:
         self.functions,self.literals,self.signatures = {},{},{}
         self.overlays = []
         observed_ids = {handoff.table[name][0] for name in self.observed_syscalls}
+        boundaries = instruction_offsets(handoff.analysis)
         for address,span in handoff.spans.items():
             if not any(i.mnemonic == "syscall" and i.operands["id"] in observed_ids for i in span.instructions):
                 continue
-            boundaries = {i.offset for i in handoff.analysis.instructions}
             if any(i.mnemonic in {"jmp","jz"} and i.operands["target"] not in boundaries
                    for i in span.instructions):
                 raise ValueError("原剧情图像加载函数跳转到未解析的原生指令。")
@@ -103,7 +104,7 @@ class NativeCGOriginalGraphJournal:
         self.handoff.validate()
         for span in self.functions.values():
             for item in span.instructions:
-                if (item.warning or item.dirty or _instruction_signature(item) != self.signatures[item.offset]):
+                if (item.warning or item.dirty or not _instruction_matches(item, self.signatures[item.offset])):
                     raise ValueError("原剧情图像记录的指令证据已经变化。")
         for row in self.calls:
             if self.handoff.source_bytes[row['offset']:row['offset']+5] != row['expected']:

@@ -26,6 +26,7 @@ from typing import Any, Iterable, Mapping, Sequence
 
 from .bin_archive import BinArchiveError, archive_directory_identity_file
 from .hcb import HcbDocument, HcbError, Instruction, normalize_encoding, parse_bytes
+from .native_read_session import function_ranges, native_read_session, shared_document_read
 
 
 DISCOVERY_SCHEMA = "fvp-studio-v2.native-target-discovery.v1"
@@ -478,19 +479,14 @@ def _instruction_token(
     return mnemonic
 
 
+@shared_document_read
 def _function_regions(document: HcbDocument) -> list[_FunctionRegion]:
     instructions = document.instructions
-    starts = [
-        index
-        for index, instruction in enumerate(instructions)
-        if instruction.mnemonic == "init_stack"
-    ]
     syscall_names = {
         index: syscall.name for index, syscall in enumerate(document.header.syscalls)
     }
     regions: list[_FunctionRegion] = []
-    for position, start_index in enumerate(starts):
-        end_index = starts[position + 1] if position + 1 < len(starts) else len(instructions)
+    for start_index, end_index in function_ranges(document):
         body = instructions[start_index:end_index]
         if not body:
             continue
@@ -3534,6 +3530,7 @@ def _capabilities(
     return capabilities, blockers
 
 
+@native_read_session()
 def discover_fvp_target(
     game_dir: str | Path,
     *,

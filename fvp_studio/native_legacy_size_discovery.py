@@ -5,8 +5,8 @@ by the third-argument setter, shared primitive-array addressing, and paired
 field initialisation. Unrecognised code does not inherit these rules.
 """
 from __future__ import annotations
-
 from .engine_patterns import engine_pattern
+
 
 import hashlib
 import re

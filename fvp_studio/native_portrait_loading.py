@@ -123,7 +123,7 @@ class NativePortraitLoading:
             self._syscalls[desc.name] = index, desc.args
 
     def _check(self, document):
-        if document.source_sha256 != self.source_sha256 or document.original_bytes != self._source_bytes:
+        if document.original_bytes != self._source_bytes:
             raise NativePortraitAcceptanceError("立绘加载器属于另一份目标脚本。")
 
     def _syscall(self, name, operands):

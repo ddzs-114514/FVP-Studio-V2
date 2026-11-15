@@ -34,6 +34,7 @@ from .native_scene_candidate import (
     prepare_native_scene_memory_context,
 )
 from .native_target_discovery import discover_fvp_target, _runtime_hcb_resolution, _select_analysis_hcb
+from .native_read_session import native_read_session
 from .native_target_profile import build_native_target_profile_template
 from .native_graphics_imports import NativeGraphicsImports, NativeExportResources
 from .native_portrait_scene import NativePortraitScene, KINDS as PORTRAIT_KINDS
@@ -49,7 +50,11 @@ from .gui_movie_program import IMPORT_NAME_RE, NativeMovieBindings, movie_scene_
 from .native_movie import NativeMovieProgram
 from .native_rotation_degrees import NativeRotationDegrees
 from .native_scene_camera import NativeSceneCamera
+from .native_scene_intro import NativeSceneIntro
+from .gui_intro_program import (KINDS as INTRO_KINDS, PAGE as INTRO_PAGE,
+    END as INTRO_END, CAMERA as INTRO_CAMERA, validate_events as validate_intro_events)
 from .native_scene_background_blur import NativeSceneBackgroundBlur
+from .native_scene_particles import NativeSceneParticles
 from .native_screen_transition import NativeSceneScreenTransition
 from .native_scene_choice_tracks import NativeSceneChoiceTracks, KINDS as CHOICE_KINDS
 from .native_scene_cg import NativeSceneCG
@@ -60,7 +65,7 @@ from .performance_install import TEST_PARENT, _robocopy_executable, _safe, inven
 
 SCHEMA = "fvp-gui-native-scene-export/1"
 SCOPE = "native_dialogue_hook_new_test_copy"
-FEATURES = {"Scene", "Background", "GuiBackgroundChange", "GuiBackgroundBlur", "Text", "Speech", "Wait", "End", "CameraShot", "Transition", "GuiMovie"} | PORTRAIT_KINDS | CHOICE_KINDS | AUDIO_KINDS
+FEATURES = {"Scene", "Background", "GuiBackgroundChange", "GuiBackgroundBlur", "GuiParticle", "Text", "Speech", "Wait", "End", "CameraShot", "Transition", "GuiMovie"} | PORTRAIT_KINDS | CHOICE_KINDS | AUDIO_KINDS | INTRO_KINDS
 CG_EXPORT_KINDS = CG_KINDS
 
 
@@ -104,6 +109,7 @@ class BoundTarget:
                 raise ExportError("source_changed", "目标游戏的脚本、程序或资源已变化，请重新生成。")
 
 
+@native_read_session()
 def bind_target(source):
     """Resolve files from local registration and the current native discovery.
 
@@ -171,7 +177,8 @@ def bind_target(source):
             raise ExportError("target_selection_needed", "启动程序尚不能唯一确定，请在本机来源登记中选择 target_executable。")
         exe_path, evidence = candidates[0]
         basis = "unique_executable_extension_candidate"
-    if exe_path.read_bytes()[:2] != b"MZ":
+    executable_bytes = exe_path.read_bytes()
+    if executable_bytes[:2] != b"MZ":
         raise ExportError("invalid_executable", "目标启动程序不是 Windows EXE。")
     suffixes = {r["suffix"] for r in evidence.get("references", ())}
     if suffixes and script_path.suffix.casefold() not in suffixes:
@@ -180,13 +187,14 @@ def bind_target(source):
     if "fvpkernel.dll" in files:
         names.add(files["fvpkernel.dll"].name)
     stamps = {name: fingerprint(files[name.casefold()]) for name in names}
-    source_bytes, analysis_bytes = script_path.read_bytes(), analysis_path.read_bytes()
+    source_bytes = script_path.read_bytes()
+    analysis_bytes = source_bytes if script_path == analysis_path else analysis_path.read_bytes()
     profile = build_native_target_profile_template(discovery)
     context = prepare_native_scene_memory_context(source_bytes, encoding, discovery, profile,
         analysis_hcb_bytes=analysis_bytes if script_path != analysis_path else None,
         analysis_encoding=discovery["hcb"]["analysis_encoding"])
     target = BoundTarget(root, script_path.name, analysis_path.name, exe_path.name,
-        sha(exe_path.read_bytes()), context, stamps,
+        sha(executable_bytes), context, stamps,
         dict(status=runtime["status"], script=script_path.name,
              executable_selection=basis, executable_evidence=evidence,
              runtime_verified=False), encoding_option is not None, discovery)
@@ -240,6 +248,10 @@ def compile_scene(target, program, anchor, *, graphics_imports=None, audio_bindi
     checkpoint_options = checkpoint_bridge_options(checkpoint_test)
     require_audio_program(checkpoint_test, program['events'])
     context = target.context
+    try:
+        validate_intro_events(program['events'])
+    except (ValueError, KeyError, TypeError) as exc:
+        raise ExportError('invalid_intro', str(exc)) from exc
     try:
         validate_sway_events(program['events'])
     except (ValueError, KeyError, TypeError) as exc:
@@ -359,6 +371,8 @@ def compile_scene(target, program, anchor, *, graphics_imports=None, audio_bindi
     threaded_state = _cg_threaded_memory_only or scene_state is not None
     has_sway = any(e['kind'] in SWAY_KINDS for e in program['events'])
     has_movie = any(e['kind'] == 'GuiMovie' for e in program['events'])
+    has_particles = any(e['kind'] == 'GuiParticle' for e in program['events'])
+    has_intro = any(e['kind'] in INTRO_KINDS for e in program['events'])
     has_audio = has_movie or any(e['kind'] in AUDIO_KINDS for e in program['events'])
     try:
         movie_scenes = movie_scene_ids(program,chapter)
@@ -370,6 +384,10 @@ def compile_scene(target, program, anchor, *, graphics_imports=None, audio_bindi
         raise ExportError('native_audio_state_required', '通用声音须配对本目标的原生状态接口和声音素材。')
     if has_sway and not threaded_state:
         raise ExportError('native_actor_sway_state_required', '持续摇摆须配对本目标的原生状态接口。')
+    if has_particles and not threaded_state:
+        raise ExportError('native_particle_state_required', '粒子须配对本目标的原生场景状态接口。')
+    if has_intro and not threaded_state:
+        raise ExportError('native_intro_state_required', '原作引言须配对本目标的原生场景状态保存／恢复接口。')
     if chapter is not None and scene_state is None and not (
             has_cg and _cg_memory_only and _cg_threaded_memory_only
             and _cg_original_graph_journal and type(_cg_native_state_bridge_out) is dict):
@@ -406,6 +424,8 @@ def compile_scene(target, program, anchor, *, graphics_imports=None, audio_bindi
     sway = None
     audio = None
     movie = None
+    particles = None
+    intro = None
     if has_cg:
         try:
             cg = NativeSceneCG(target, code, graphics_imports, source_targets=cg_source_targets,
@@ -415,6 +435,11 @@ def compile_scene(target, program, anchor, *, graphics_imports=None, audio_bindi
                                **(dict(use_original_graph_journal=True) if _cg_original_graph_journal else {}))
         except (ValueError, KeyError) as exc:
             raise ExportError("native_cg_memory_binding_rejected", str(exc)) from exc
+    if has_particles:
+        try:
+            particles = NativeSceneParticles(target, code, cg or scene_state)
+        except (ValueError, KeyError, OSError) as exc:
+            raise ExportError('native_particle_not_connected', str(exc)) from exc
     if has_audio:
         try:
             NativeAudioProgram.capture_original_audio(target,cg or scene_state,audio_bindings.native,code)
@@ -440,7 +465,7 @@ def compile_scene(target, program, anchor, *, graphics_imports=None, audio_bindi
     if has_choices and ([e["kind"] for e in program["events"]].count("End") != 1
             or program["events"][-1]["kind"] != "End"):
         raise ExportError("invalid_scene_end", "使用选项的测试场景须只有一个结束节点，并放在最后。")
-    if any(e["kind"] == "CameraShot" for e in program["events"]) or (cg and cg.requires_retained_camera):
+    if any(e["kind"] in {"CameraShot", INTRO_CAMERA} for e in program["events"]) or (cg and cg.requires_retained_camera):
         try:
             camera = NativeSceneCamera(target, code)
         except (ValueError, KeyError) as exc:
@@ -450,6 +475,14 @@ def compile_scene(target, program, anchor, *, graphics_imports=None, audio_bindi
             camera.snapshot = storage.reserve(camera.snapshot,"scene_camera")
         code.extend(camera.snapshot["snapshot"])
         camera.restore_current()
+    if has_intro:
+        try:
+            intro = NativeSceneIntro(target, code)
+            storage = cg.snapshot_storage if cg else scene_state.snapshot_storage
+            intro.snapshot = storage.reserve(intro.snapshot, 'scene_intro')
+            code.extend(intro.snapshot['snapshot'])
+        except (ValueError, KeyError) as exc:
+            raise ExportError('native_intro_not_connected', str(exc)) from exc
     if cg:
         try:
             cg.bind_camera(camera, screen)
@@ -513,7 +546,7 @@ def compile_scene(target, program, anchor, *, graphics_imports=None, audio_bindi
             audio = NativeAudioProgram(target, cg or scene_state, audio_events, code, audio_bindings)
         except (ValueError, KeyError) as exc:
             raise ExportError('native_audio_not_connected', str(exc)) from exc
-    if (camera or portrait_scene or blur or screen or cg or audio) and ([e["kind"] for e in program["events"]].count("End") != 1
+    if (camera or portrait_scene or blur or screen or cg or audio or particles) and ([e["kind"] for e in program["events"]].count("End") != 1
             or program["events"][-1]["kind"] != "End"):
         raise ExportError("invalid_scene_end", "使用镜头或立绘的测试场景须只有一个结束节点，并放在最后。")
     if movie:
@@ -534,7 +567,7 @@ def compile_scene(target, program, anchor, *, graphics_imports=None, audio_bindi
             choice_class = NativeChapterRoutes if routed_chapter else NativeSceneChoiceTracks
             choices = choice_class(target, program["events"], code,
                 portraits=portrait_scene, camera=camera, blur=blur, screen=screen,
-                audio=audio,
+                audio=audio, particles=particles,
                 **(dict(boundary_ms=chapter["boundary_ms"], story_bank=story_bank,
                     movie_handoff=movie.handoff if movie else None,
                     subroutine_entries=any("transition" in r for r in chapter["routes"]),
@@ -660,6 +693,8 @@ def compile_scene(target, program, anchor, *, graphics_imports=None, audio_bindi
                     portrait_scene.emit(dict(kind="Hide", actor=actor))
             if blur:
                 blur.clear()
+            if particles:
+                particles.clear()
             if camera:
                 camera.finish()
             (cg if cg is not None else scene_state).cleanup_owned_threads(reason="chapter_scene_boundary")
@@ -761,6 +796,7 @@ def compile_scene(target, program, anchor, *, graphics_imports=None, audio_bindi
                     native_complete_apply_count=1)
         elif kind in {"Background", "GuiBackgroundChange"}:
             if camera:
+                camera.stop_continuous()
                 camera.join()
             if portrait_scene:
                 portrait_scene.join()
@@ -825,6 +861,16 @@ def compile_scene(target, program, anchor, *, graphics_imports=None, audio_bindi
                     level="error", code="native_screen_transition_event_rejected", event_index=index,
                     kind=kind, message=str(exc))]) from exc
             details = dict(target_native_screen_transition=True)
+        elif kind == 'GuiParticle':
+            try:
+                if cg is not None and cg.active is not None:
+                    raise ValueError('CG 显示期间请先让 CG 退场，再设置粒子。')
+                particles.emit(event)
+            except (ValueError, KeyError, TypeError) as exc:
+                raise ExportError('native_particle_event_rejected', str(exc), issues=[dict(
+                    level='error', code='native_particle_event_rejected', event_index=index,
+                    kind=kind, message=str(exc))]) from exc
+            details = dict(target_native_particle=True)
         elif kind == "GuiBackgroundBlur":
             try:
                 if camera:
@@ -837,6 +883,19 @@ def compile_scene(target, program, anchor, *, graphics_imports=None, audio_bindi
                     level="error", code="native_background_blur_event_rejected", event_index=index,
                     kind=kind, message=str(exc))]) from exc
             details = dict(target_native_background_blur=True)
+        elif kind == INTRO_END:
+            intro.close()
+            if camera:
+                camera.stop_continuous()
+            details = dict(native_intro_closed=True, continuous_camera_waited=False,
+                           continuous_camera_exit='apply_authored_endpoint')
+        elif kind == INTRO_CAMERA:
+            try:
+                camera.emit_continuous(event, portrait_scene.states.values() if portrait_scene else ())
+            except (ValueError, KeyError) as exc:
+                raise ExportError('native_intro_camera_rejected', str(exc)) from exc
+            details = dict(target_native_camera=True, continues_across_pages=True,
+                           native_wait_gate=0, native_text_gate=0)
         elif kind == "CameraShot":
             try:
                 if event.get("duration_ms") == 0 and (screen is None or screen.covered is None):
@@ -849,7 +908,7 @@ def compile_scene(target, program, anchor, *, graphics_imports=None, audio_bindi
             except (ValueError, KeyError) as exc:
                 raise ExportError("native_camera_event_rejected", str(exc)) from exc
             details = dict(target_native_camera=True)
-        elif kind in {"Text", "Speech", "GuiVoiceLine"}:
+        elif kind in {"Text", "Speech", "GuiVoiceLine", INTRO_PAGE}:
             if not target.encoding_confirmed and not event["text"].isascii():
                 raise ExportError("target_encoding_needed", "输出非 ASCII 台词前，请在本机来源登记中确认 target_encoding；不会猜测日文或汉化版编码。")
             speaker = "narration"
@@ -859,13 +918,16 @@ def compile_scene(target, program, anchor, *, graphics_imports=None, audio_bindi
                 if len(matches) != 1:
                     raise ExportError("speaker_not_connected", "当前目标没有唯一对应的原生说话人：" + event["display_name"])
                 speaker = matches[0]
+            if kind == INTRO_PAGE:
+                intro.begin()
             payload, dialogue_report = _compile_inserted_dialogue(context.document,
                 context.dialogue_profile, [dict(line_id=event["line_id"],
                     speaker_id=speaker, text=event["text"], voice_id=None)],
                 audio.native.voice.dialogue_abi if kind == 'GuiVoiceLine' else context.abi,
                 analysis_document=context.analysis_document,
                 before_print_bytes=audio.voice_before_print(event) if kind == 'GuiVoiceLine' else b'',
-                after_print_bytes=audio.voice_start(event) if kind == 'GuiVoiceLine' else b'')
+                after_print_bytes=(audio.voice_start(event) if kind == 'GuiVoiceLine'
+                    else intro.after_prepare(event) if kind == INTRO_PAGE else b''))
             if kind == 'GuiVoiceLine' and audio.voice_dialogue is not None:
                 payload = audio.voice_dialogue.rewrite(payload)
             elif cg:
@@ -917,9 +979,12 @@ def compile_scene(target, program, anchor, *, graphics_imports=None, audio_bindi
             if scene_state is not None:
                 scene_state.cleanup_owned_threads(reason="before_scene_end_restore")
             if camera:
-                camera.finish()
+                camera.finish(wait=not bool(intro))
             if portrait_scene:
                 portrait_scene.finish()
+            if intro:
+                code.extend(intro.snapshot['restore'])
+                intro.restore_original_mode()
             if camera:
                 code.extend(camera.snapshot["restore"])
             if blur:
@@ -935,8 +1000,10 @@ def compile_scene(target, program, anchor, *, graphics_imports=None, audio_bindi
                 # original caches along with retained native decoders; without
                 # one, keep the legacy cache invalidation behavior.
                 audio.finish()
+            if particles:
+                particles.finish()
             details = dict(allocated_portraits_cleared=bool(portrait_scene),
-                allocated_cg_cleared=bool(cg), script_state_restored=bool(portrait_scene or camera or blur or screen))
+                allocated_cg_cleared=bool(cg), script_state_restored=bool(portrait_scene or camera or blur or screen or intro))
         else:
             details = {}
             if kind == "Wait" and portrait_scene:
@@ -944,7 +1011,9 @@ def compile_scene(target, program, anchor, *, graphics_imports=None, audio_bindi
                 details = dict(target_native_motions_joined=True)
             if kind == "Wait" and camera:
                 camera.join()
-                details["target_native_camera_joined"] = True
+                details["target_native_camera_joined"] = not camera.continuous
+                if camera.continuous:
+                    details['continuous_camera_kept_running'] = True
             if kind == "Wait" and blur:
                 blur.join()
                 details["target_native_background_blur_joined"] = True
@@ -1024,12 +1093,19 @@ def compile_scene(target, program, anchor, *, graphics_imports=None, audio_bindi
         report["native_camera"] = camera.report()
         report.update(original_visual_state_inherited=False, original_engine_resources_restored=False)
         report["limitations"].append("镜头使用目标原生运动和参考景深；尚未实机确认旧剧情接回后的完整画面恢复。")
+    if intro:
+        report['native_intro'] = intro.report()
+        report['limitations'].append('引言按明确选择的原作样式输出；网页字号、淡入淡出和每字毫秒数不换算成原生参数。')
     if sway:
         report['native_actor_sway'] = sway.report()
         from .gui_actor_nod import KIND as NOD, contract as nod_contract
         if any(e['kind'] == NOD for e in program['events']):
             report['native_actor_nod'] = dict(**nod_contract(), compiled=True,
                 operations=[v for v in sway.operations if v['kind'] == NOD])
+    if particles:
+        report['native_particles'] = particles.report()
+        stamps.update(particles.binding.stamps)
+        report['limitations'].append('粒子使用当前游戏的原作预设，切场清理，退出时重建原作缓存的预设；没有捕获每颗粒子的位置和运行标志，实机效果及存读档仍待确认。')
     if audio:
         report['native_audio'] = dict(audio.report(), scene_export_connected=True,
             chapter_mainline_connected=True, local_choice_branch_connected=bool(choices))
@@ -1202,15 +1278,18 @@ class NativeSceneExporter:
         self.runtime = runtime
         self.output_root, self.test_parent = _safe(Path(output_root)), _safe(Path(test_parent))
         for source in runtime.sources.values():
-            root = _safe(source.root)
+            # Keep missing registrations protected without blocking the server.
+            # Actual target binding and source reads still require real files.
+            root = _safe(source.root, allow_missing=True)
             for destination in (self.output_root, self.test_parent):
                 if destination == root or root in destination.parents or destination in root.parents:
                     raise ExportError("unsafe_target", "输出位置不能与已登记的游戏来源重叠。")
 
-    def make_builder(self, request, *, native_rotation_converter):
+    def make_builder(self, request, *, native_rotation_converter, local_portrait_resolver=None):
         project = request["document"]["project"]
         return SceneBuilder(self.runtime, project, project["scenes"][request["scene_id"]],
-            native_export_target=True, native_rotation_converter=native_rotation_converter)
+            native_export_target=True, native_rotation_converter=native_rotation_converter,
+            local_portrait_resolver=local_portrait_resolver)
 
     def build(self, request, update, *, _cg_native_state_candidate=None, _scene_native_state_candidate=None):
         checkpoint_test = checkpoint_enabled(request)
@@ -1223,6 +1302,21 @@ class NativeSceneExporter:
         # Reject unconnected semantics before expensive size/resource work.
         issues = []
         bound = {}
+        from .gui_local_portrait import LocalPortraitBank, LocalPortraitResolver, referenced_bodies, validate_bindings
+        scenes = [scene]
+        if "chapter_id" in request:
+            from .gui_chapter import chapter_plan
+            scenes = [project["scenes"][sid] for sid in chapter_plan(request["document"], request["chapter_id"])["scene_ids"]]
+        local_bodies = referenced_bodies(project, scenes)
+        local_bindings = validate_bindings(request.get("local_portrait_bindings", {}))
+        local_resolver = None
+        if local_bodies or local_bindings:
+            bank = getattr(self.runtime, "local_portraits", None)
+            if not isinstance(bank, LocalPortraitBank):
+                raise ExportError("local_portrait_unavailable", "当前服务尚未接通本地 PNG 立绘库。")
+            bound["target"] = bank.bind_target(self.runtime, project["source"],
+                {key:request[key] for key in OPTION_FIELDS if key in request})
+            local_resolver = LocalPortraitResolver(bank, bound["target"], local_bindings, local_bodies)
         def rotation_converter(degrees):
             # Binding is lazy: an unsupported scene without tilt is rejected
             # before costly discovery. Use the request's exact local target
@@ -1232,7 +1326,8 @@ class NativeSceneExporter:
             if "rotation" not in bound:
                 bound["rotation"] = NativeRotationDegrees(bound["target"])
             return bound["rotation"](degrees)
-        builder = self.make_builder(request, native_rotation_converter=rotation_converter)
+        builder = self.make_builder(request, native_rotation_converter=rotation_converter,
+            **(dict(local_portrait_resolver=local_resolver) if local_resolver is not None else {}))
         if not issues:
             program = builder.translate()
             issues = [i for i in builder.issues if i["level"] == "error"]
@@ -1248,6 +1343,8 @@ class NativeSceneExporter:
                             message=f"当前目标的 {event['kind']} 输出尚未接通，不能省略后生成。"))
         if issues:
             raise ExportError("scene_needs_changes", "当前场景有内容尚不能输出到该游戏。", issues=issues)
+        if local_resolver is not None:
+            local_resolver.require_export_capability(program)
         require_audio_program(checkpoint_test, program['events'])
         source = source_for_request(self.runtime, request)
         update("compiling", "正在按目标游戏的原生调用生成场景…")
@@ -1271,7 +1368,7 @@ class NativeSceneExporter:
             cg_sources = bind_cg_sources(self.runtime, target, program["events"])
             native_state={}
         scene_state, restore_pending = None, None
-        visual_kinds = PORTRAIT_KINDS | AUDIO_KINDS | {"Background", "GuiBackgroundChange", "GuiBackgroundBlur", "CameraShot", "Transition", "GuiMovie"}
+        visual_kinds = PORTRAIT_KINDS | AUDIO_KINDS | INTRO_KINDS | {"Background", "GuiBackgroundChange", "GuiBackgroundBlur", "GuiParticle", "CameraShot", "Transition", "GuiMovie"}
         ordinary_state_requested = (checkpoint_test or _scene_native_state_candidate is True or
             _scene_native_state_candidate is None and isinstance(target, BoundTarget)
             and any(e['kind'] in visual_kinds for e in program['events']))
@@ -1310,7 +1407,8 @@ class NativeSceneExporter:
                 audio_bindings=audio_bindings, movie_bindings=movie_bindings,
                 rotation_contract=bound.get("rotation"), **compile_options)
         except ExportError as exc:
-            if checkpoint_test or scene_state is None or self.requires_paired_scene_state or audio_bindings is not None:
+            if (checkpoint_test or scene_state is None or self.requires_paired_scene_state or audio_bindings is not None
+                    or any(e['kind'] == 'GuiParticle' for e in program['events'])):
                 raise
             # This is an optional restoration enhancement, not an authored
             # scene feature. Unsupported native state layouts retain the SAME
@@ -1354,7 +1452,7 @@ class NativeSceneExporter:
         movie_files = {}
         try:
             archive_files, archive_sources, archive_outputs = imports.publish(folder)
-            archive_reports = dict(imports.reports)
+            archive_reports = {row["target_archive"]: deepcopy(row) for row in imports.reports}
             if audio_bindings is not None:
                 if set(audio_bindings.groups) & set(archive_files):
                     raise ValueError('声音与图像不能同时替换同一素材包。')
@@ -1372,6 +1470,11 @@ class NativeSceneExporter:
                     transcoded=False, decoder_compatibility_verified=False, runtime_verified=False)
         except ValueError as exc:
             raise ExportError("resource_pack_failed", str(exc)) from exc
+        if local_resolver is not None:
+            report['local_portraits'] = dict(schema='fvp-local-portrait-export/1',
+                entries=list(builder.resources.local_portraits.values()), scene_export_connected=True,
+                chapter_export_connected='chapter_id' in request, source_native_size=False,
+                runtime_verified=False)
         report.update(resource_archives=dict(sources=archive_sources, outputs=archive_outputs,
                                             reports=archive_reports))
         target.check_unchanged()

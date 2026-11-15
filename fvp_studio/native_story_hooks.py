@@ -25,6 +25,18 @@ def _value(instruction):
 
 
 def reachable_native_instructions(document, runtime_document=None):
+    from copy import deepcopy
+    from .native_read_session import memoized_native_read, native_read_is_active
+    runtime = runtime_document or document
+    if not native_read_is_active(document) or not native_read_is_active(runtime):
+        return _reachable_native_instructions(document, runtime)
+    key = (_reachable_native_instructions, runtime.original_bytes, runtime.header.entry_point)
+    offsets, report = memoized_native_read(document, key,
+        lambda: _reachable_native_instructions(document, runtime))
+    return offsets, deepcopy(report)
+
+
+def _reachable_native_instructions(document, runtime_document=None):
     instructions = document.instructions
     indexes = {item.offset: index for index, item in enumerate(instructions)}
     entry = indexes.get(document.header.entry_point)

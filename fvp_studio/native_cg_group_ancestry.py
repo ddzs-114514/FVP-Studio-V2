@@ -45,7 +45,7 @@ class NativeCGGroupAncestry:
         candidates = set()
         phase_contexts = {}
         for plan in stage.plans:
-            plan["closure"].compile_snapshot(self.source)
+            plan["closure"].validate_snapshot_source(self.source)
             effects, _, traces, _ = stage._creator(plan["creator"],
                 tuple(_literal(v) for v in plan["creator_arguments"]),
                 plan["creator_globals"], plan["graph"])
@@ -260,7 +260,7 @@ class NativeCGGroupAncestry:
             if not isinstance(stage.executable,bytes) or not stage.executable:
                 raise ValueError("CG 分组恢复的原生程序绑定已经变化。")
             self.native_groups.validate(stage.executable)
-        self.closure.compile_snapshot(self.source)
+        self.closure.validate_snapshot_source(self.source)
         for address in self.closure.dependencies:
             if any(i.dirty or i.warning or not i.known for i in self.backend.spans[address].instructions):
                 raise ValueError("CG 上层分组的原生指令已经变化。")

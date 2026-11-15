@@ -39,3 +39,5 @@ cache/
 work/
 test_games/
 *.log
+user_data/
+desktop_candidate_20261025/.venv/

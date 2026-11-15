@@ -41,7 +41,7 @@ class NativePortraitSwapPose:
             raise NativePortraitAcceptanceError("换装姿态属于另一个加载器。")
         loader._check(document)
         self.rotation.assert_target(self.target)
-        self.closure.compile_snapshot(document)
+        self.closure.validate_snapshot_source(document)
 
     def avoids_setter(self, fields):
         return self.rotation.setter_changes_angle(fields["rotation"])

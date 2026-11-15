@@ -1,0 +1,56 @@
+FVP Studio V2 0.2.4 — 2026-11-15
+
+Scope
+Publish the frozen, completed desktop editor and PNG authoring/export chain,
+plus the shared backend dependency closure. Retain the previously sanitized
+web GUI, GPL-3.0-or-later, private exact-digest native bindings and output guards.
+This is one ordinary main-branch update, not a complete development-tree mirror.
+
+Included
+- Desktop library and OP/introduction tabs, native introductions, continuous
+  motion, background blur, cross-scene rehearsal, save/edit/undo and export wiring.
+- PNG whole-image and multi-expression import, fixed-canvas alignment, project
+  asset ownership/save-as, offline preview, project-wide expression remapping/undo,
+  target-bound conversion and scene/chapter native export.
+- target-native/1 capability policy: local visual evidence is informational,
+  not an export allowlist. No sample-only target/canvas/frame-count/actor-count/
+  motion-duration/curve restrictions are reintroduced. PNG format, pixel/memory
+  budgets, compatible native encoding, target binding, expression indices,
+  valid parameters and actual compiler capabilities still gate output.
+- Completed startup dependency/port discovery, export history retention,
+  chapter-button refresh, camera timing validation, save feedback, exit draft
+  guards, PNG temporary/binding ownership lifecycle, help and keyboard/UI polish.
+- Missing registered roots no longer prevent all exporters from initializing:
+  only registration overlap comparison may accept an unavailable root. Real
+  asset, target-binding and output reads remain strict and overlap guards remain.
+
+Release-only adaptations
+Keep package-owned adapters, explicit private bindings, blank preview and safe
+new-only output paths. Remove local PNG runtime-evidence fingerprints/paths while
+retaining target-native policy. Native instruction signatures stay private and
+exact-hash gated. Desktop connects to an identity-checked owned launcher or an
+explicit port; the portable fallback is 18826, not a developer's running service.
+Use installed system fonts, not bundled fonts or developer paths. Omit developer
+QA fallback searches and the legacy fixed-path debug BAT. Do not include venvs,
+user_data, registrations, converted assets, user projects, media or QA receipts.
+
+Explicitly excluded / unresolved
+- New semi-transparent / silhouette-changing PNG differential candidate is NOT
+  included. Current encoder is still opaque_patch/1, with its format constraints.
+- Intermittent fast-forward/completion exit issue remains open, not fixed here.
+- Cross-process audio save/load code has later synthetic cold-load fixes but
+  remains an opt-in experiment without real save/exit/reopen/load/listening
+  acceptance. Do not distribute its C/H helper or compiled payload. Existing
+  release boundary refuses explicit experimental requests; never silently claim
+  export success when a required private or experimental component is absent.
+- PNG evidence is bounded placement/expression evidence, not full runtime or
+  motion acceptance. runtime_verified=false and save_load_verified=false.
+
+Verification
+This publication does not run smoke tests or lengthy regressions. Verify frozen
+input hashes, syntax/dependency closure, release-only changes, absence of private
+paths/signatures/media, exact staged whitelist, license/visibility and the final
+remote Git tree and anonymous key files. Only directly related small checks may
+run; old source/offscreen/runtime results are not presented as this run's tests.
+No development source writes, service reloads, editor refreshes, real game reads,
+new test-game creation, game launches or configuration registration changes.

@@ -261,7 +261,7 @@ class NativeAudioBackend:
 
     def validate(self):
         for binding in self.bindings.values():
-            binding['closure'].compile_snapshot(self.source)
+            binding['closure'].validate_snapshot_source(self.source)
 
     def prepare(self, kind, output, *, fade_in=False):
         """Append a skipped private helper; all original source bytes stay intact."""

@@ -12,7 +12,7 @@ import hashlib
 from types import MappingProxyType
 
 from .hcb import HcbDocument
-from .hoshimemo_scene_hook import _push_global, _pop_global
+from .hoshimemo_scene_hook import HoshimemoSceneHookError, _push_global, _pop_global
 from .native_portrait_acceptance import NativePortraitAcceptanceError, _function_spans
 
 
@@ -155,9 +155,18 @@ class NativeScriptStateClosure:
         from copy import deepcopy
         return deepcopy(self._report)
 
-    def compile_snapshot(self, document):
-        if document.source_sha256 != self.source_sha256 or document.original_bytes != self._source_bytes:
+    def validate_snapshot_source(self, document):
+        # Exact source bytes already establish identity; no digest or generated
+        # snapshot/report is needed when the caller only wants validation.
+        if document.original_bytes != self._source_bytes:
             raise NativePortraitAcceptanceError("原生状态快照属于另一份目标脚本。")
+        for global_id in self.global_ids:
+            number = int(global_id)
+            if not 0 <= number <= 0xFFFF:
+                raise HoshimemoSceneHookError(f"global ID 超出 u16 范围: {number}")
+
+    def compile_snapshot(self, document):
+        self.validate_snapshot_source(document)
         snapshot = b"".join(_push_global(x) for x in self.global_ids)
         restore = b"".join(_pop_global(x) for x in reversed(self.global_ids))
         return dict(snapshot=snapshot, restore=restore, report=dict(

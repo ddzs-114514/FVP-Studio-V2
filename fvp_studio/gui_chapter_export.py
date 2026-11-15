@@ -25,7 +25,7 @@ class ChapterExporter(SceneExporter):
         from .gui_native_feature_routing import needs_native_gestures_or_cg_transition
         if any((isinstance(scene.get('setup'), dict) and scene['setup'].get('cg') is not None)
                or any(isinstance(b, dict) and b.get('kind') == 'movie' for b in scene.get('beats', []))
-               or needs_native_gestures_or_cg_transition(scene)
+               or needs_native_gestures_or_cg_transition(scene, project)
                for scene in scenes):
             from .gui_native_chapter_export import NativeChapterExporter, REQUEST_SCHEMA
             native_request = dict(request, schema=REQUEST_SCHEMA)

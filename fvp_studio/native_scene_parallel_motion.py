@@ -275,7 +275,7 @@ class NativeSceneParallelMotion:
                 or self._check_starts() != self._geometry_binding
                 or tuple(loader._active_primitive(r.slot) for r in self.rows) != self._current):
             raise NativePortraitAcceptanceError("普通角色同拍运动的原生证据、私有标志或已准备计划发生变化。")
-        self._closure.compile_snapshot(doc)
+        self._closure.validate_snapshot_source(doc)
 
     def runtime_guard_code(self) -> bytes:
         self.check(self.loader, self._source)

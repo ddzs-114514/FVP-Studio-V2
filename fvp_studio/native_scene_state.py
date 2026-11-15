@@ -149,7 +149,7 @@ class NativeSceneState:
         self.original_graph_journal.validate()
         self.layers.validate()
         self.motion_binding.validate(self.channels, self.primitives)
-        self.background_state.compile_snapshot(self.source)
+        self.background_state.validate_snapshot_source(self.source)
 
     def report(self):
         return dict(schema=SCHEMA, cg_loading_required=False, cg_events_added=False,
