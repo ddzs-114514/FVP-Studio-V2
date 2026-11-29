@@ -13,7 +13,8 @@ from weakref import WeakValueDictionary, finalize
 
 from .bin_archive import archive_entry_table_file, build_archive, hzc_metadata
 from .gui_runtime import GuiRuntimeError, ID_RE, fingerprint
-from .local_portrait_codec import (CODEC, STRATEGY, MAX_FRAMES, MAX_GROUP_PIXELS,
+from .gui_target_selection import TargetBindingCache, bind_runtime_target, select_source
+from .local_portrait_codec import (CODEC, STRATEGIES, STRATEGY_SELECTION, MAX_FRAMES, MAX_GROUP_PIXELS,
     MAX_PIXELS, MAX_PNG_BYTES, PortraitConversionError, convert_frames, decode_png, header_family)
 from .performance_install import _safe
 from .local_portrait_profiles import REVIEWED_PROFILES
@@ -185,7 +186,10 @@ def capability(target=None):
     ready = bool(namespace and Path(namespace).name == namespace)
     evidence = bool(profile and profile.get("runtime_verified") and profile.get("evidence_id"))
     return dict(schema="fvp-local-portrait-capability/1", backend_connected=True,
-        supported=ready, runtime_verified=False, strategy=STRATEGY, codec=CODEC,
+        # Per-binding strategy is in conversion.strategy; capability names the
+        # selection algorithm so prepare caches cannot mix algorithm versions.
+        supported=ready, runtime_verified=False, strategy=STRATEGY_SELECTION,
+        strategies=list(STRATEGIES), codec=CODEC,
         expression_select=ready, expression_blend=ready,
         transform_scope=["xy", "z", "r", "s2", "alpha", "parts", "camera",
                          "GuiActorSlide", "GuiActorMove", "GuiActorSwap",
@@ -239,7 +243,8 @@ def encoding_profile(target):
     target.check_unchanged()
     cap = capability(target)
     reviewed = REVIEWED_PROFILES.get(cap["target_identity"], {}) if cap["supported"] else {}
-    return dict(codec=CODEC, margin=reviewed.get("margin", 2), header_samples=found,
+    return dict(codec=CODEC, strategy_selection=STRATEGY_SELECTION, strategies=list(STRATEGIES),
+                margin=reviewed.get("margin", 2), header_samples=found,
                 sampling_verified=bool(reviewed.get("runtime_verified")), capability=cap), (path, stamp)
 
 
@@ -309,7 +314,8 @@ class LocalPortraitBank:
         self.root.mkdir(parents=True, exist_ok=True)
         self.root = _safe(self.root)
         self.lock = RLock()
-        self.blobs, self.cache, self.targets = {}, {}, OrderedDict()
+        self.blobs, self.cache = {}, {}
+        self._standalone_targets = TargetBindingCache()
         self.bindings = OrderedDict()  # Recent prepared bindings, not a lifetime quota.
         self._live_bindings = WeakValueDictionary()
 
@@ -379,23 +385,8 @@ class LocalPortraitBank:
 
     def bind_target(self, runtime, source_id, options):
         from .gui_native_scene_export import bind_target
-        from .gui_target_selection import select_source
         source = select_source(runtime._source(source_id), options)
-        key = (source.id, str(source.root), tuple(sorted(options.items())))
-        with self.lock:
-            target = self.targets.get(key)
-            if target is not None:
-                try:
-                    target.check_unchanged()
-                    self.targets.move_to_end(key)
-                    return target
-                except (ValueError, OSError):
-                    self.targets.pop(key, None)
-            target = bind_target(source)
-            self.targets[key] = target
-            while len(self.targets) > 4:
-                self.targets.popitem(last=False)
-            return target
+        return bind_runtime_target(runtime, source, bind_target, self._standalone_targets)
 
     def prepare(self, body, target):
         manifest = local_manifest(body)

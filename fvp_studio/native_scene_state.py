@@ -6,7 +6,7 @@ and presentation are deliberately NOT prerequisites for this restoration.
 """
 from copy import deepcopy
 
-from .hoshimemo_scene_hook import _push_global, _pop_global
+from .hoshimemo_scene_hook import HOSHIMEMO_SCENE_HOOK_ABI, _arguments, _call, _push_global, _pop_global
 from .native_background_layers import NativeBackgroundLayers
 from .native_cg_motion_quiescence import CHANNELS
 from .native_cg_motion_stop_binding import NativeCGMotionStopBinding
@@ -17,6 +17,7 @@ from .native_cg_snapshot_storage import NativeCGSnapshotStorage
 from .native_cg_thread_handoff import NativeCGThreadHandoff
 from .native_cg_thread_slots import NativeCGThreadSlots
 from .native_portrait_dialogue import NativePortraitDialogue
+from .native_portrait_handles import extract_dispatcher_handles
 from .native_portrait_slots import NativePortraitSlots
 from .native_script_state import NativeScriptStateClosure
 
@@ -25,7 +26,7 @@ SCHEMA = "fvp-native-scene-state/1"
 
 
 class NativeSceneState:
-    def __init__(self, target):
+    def __init__(self, target, *, image_ed_slot=None):
         self.target, self.context = target, target.context
         self.source, self.analysis = self.context.document, self.context.analysis_document
         executable = (target.root / target.executable).read_bytes()
@@ -44,6 +45,35 @@ class NativeSceneState:
             primitives.update(handles['primitive_ids'])
             graphs.update(handles['graph_ids'])
             parts.update(handles['parts_ids'])
+        self.ed_slot8_clear = b''
+        self.ed_slot8_range = None
+        self.ed_slot8_buffers = []
+        extra_globals = set()
+        if (image_ed_slot is not None
+                and self.analysis.source_sha256 == HOSHIMEMO_SCENE_HOOK_ABI.clean_source_sha256
+                and all(slot.selector != 8 for slot in self.catalog.slots)):
+            # The lookout scene uses the original childhood Yume registration
+            # (selector/action/outfit 8/10/9). Its timed exit is not a carrier
+            # for authoring actors. Keep it separate from the allocatable slots.
+            dispatcher = target.discovery['profile_seed']['native_symbols']['portrait_dispatcher']
+            handles, _ = extract_dispatcher_handles(self.source, self.analysis, dispatcher,
+                selector=8, primitive_ids=(114, 115), action_code=10, outfit_code=9)
+            clear = (_arguments([8, None]) + _call(self.catalog.clear_target)
+                     + _arguments([1000, None, None]) + _call(self.catalog.apply_target))
+            start = 0x9B15A
+            if any(doc.original_bytes[start:start+len(clear)] != clear for doc in (self.source, self.analysis)):
+                raise ValueError('当前目标与原作展望台 8 号角色退场调用不一致。')
+            self.ed_slot8_clear = clear
+            self.ed_slot8_buffers = handles['buffers']
+            primitives.update(handles['primitive_ids'])
+            graphs.update(handles['graph_ids'])
+            parts.update(handles['parts_ids'])
+            extra_globals.update(handles['binding_global_ids'])
+        if image_ed_slot is not None:
+            self.native_groups.validate_pair(image_ed_slot, 0)
+            if image_ed_slot in graphs or image_ed_slot in primitives:
+                raise ValueError('ED 图层与当前目标的舞台素材共用了编号。')
+            graphs.add(image_ed_slot)
         if 0 in primitives:
             raise ValueError("普通场景不能将原生全局图层 0 当作自己的角色或背景。")
         self.primitives, self.graphs = tuple(sorted(primitives)), tuple(sorted(graphs))
@@ -72,7 +102,9 @@ class NativeSceneState:
         self.background_state = NativeScriptStateClosure(self.source, self.analysis,
             sorted(set(roots)), runtime_context=self.context)
         lifecycle = self.catalog.compile_known_entry_lifecycle(self.source)
-        ids = sorted(set(lifecycle['report']['global_ids']) | set(self.background_state.global_ids))
+        self.ed_entry_clear = lifecycle['clear'] if image_ed_slot is not None else b''
+        self.ed_entry_clear_range = None
+        ids = sorted(set(lifecycle['report']['global_ids']) | set(self.background_state.global_ids) | extra_globals)
         self.snapshot = self.snapshot_storage.reserve(dict(
             snapshot=b''.join(_push_global(g) for g in ids),
             restore=b''.join(_pop_global(g) for g in reversed(ids)),
@@ -87,6 +119,10 @@ class NativeSceneState:
             raise ValueError("普通场景状态恢复需要尚未使用的独立原生函数入口。")
         self.output = output
         output.extend(self.snapshot['snapshot'])
+        if self.ed_slot8_clear:
+            start = len(output)
+            output.extend(self.ed_slot8_clear)
+            self.ed_slot8_range = [start, len(output)]
 
     def bind_camera(self, camera):
         from .native_scene_dialogue_guard import NativeSceneDialogueGuard
@@ -103,6 +139,13 @@ class NativeSceneState:
                 raise ValueError("普通场景的角色槽与原剧情资源快照不一致。")
             self.dialogue = portraits.dialogue
         else:
+            # The original story may already have a portrait on stage. With no
+            # authored actors there is no NativePortraitScene to clear it. Use
+            # the same catalogued entry calls after saving the original state.
+            if self.ed_entry_clear:
+                start = len(self.output)
+                self.output.extend(self.ed_entry_clear)
+                self.ed_entry_clear_range = [start, len(self.output)]
             family = self.target.discovery['profile_seed']['native_symbols']['portrait_lifecycle_family']
             self.dialogue = NativePortraitDialogue(self.context, family, self.output, cg_guard=self.guard)
 
@@ -153,6 +196,8 @@ class NativeSceneState:
 
     def report(self):
         return dict(schema=SCHEMA, cg_loading_required=False, cg_events_added=False,
+            actorless_ed_portrait_clear_range=self.ed_entry_clear_range,
+            ed_slot8_clear_range=self.ed_slot8_range, ed_slot8_buffers=self.ed_slot8_buffers,
             owned_primitives=list(self.primitives), resource_graphs=list(self.graphs),
             original_resource_journal=self.original_graph_journal.report(),
             original_scene_globals=deepcopy(self.snapshot['report']),

@@ -1,8 +1,8 @@
 """Reviewed Hoshimemo HD opening layout, bound to the current parsed image.
 
 The clean-image identity is already cached by HcbDocument. No extra file hash
-pass is performed here. A translated overlay must also pass the normal paired
-context check and exact dependency-byte checks. Other targets are refused.
+pass is performed here. The paired Chinese overlay re-encodes one punctuation
+string. All remaining bytes of every dependency must match the clean image.
 """
 from copy import deepcopy
 import struct
@@ -14,6 +14,9 @@ from .portrait_emitter import _encode_push
 SCHEMA = 'fvp-native-scene-intro/1'
 MODE_HELPER = 0x4B979
 MODE_GLOBAL = 859
+# Same line-breaking characters in the reviewed Chinese layout, including
+# the final ideographic space. The instruction length and offsets are fixed.
+INTRO_PUNCTUATION = (0x4F101, "“”。、？！」』☆）\u3000", "gbk")
 
 
 class NativeSceneIntro:
@@ -27,7 +30,7 @@ class NativeSceneIntro:
                 or abi.print_argument_count != 4 or abi.print_includes_wait):
             raise ValueError('此目标尚未绑定原作引言布局；当前仅开放已审核的星空 HD 原版及其配对汉化脚本。')
         self.closure = NativeScriptStateClosure(source, analysis, [MODE_HELPER],
-            runtime_context=context)
+            runtime_context=context, reencoded_literal=INTRO_PUNCTUATION)
         self.snapshot = self.closure.compile_snapshot(source)
         if MODE_GLOBAL not in self.closure.global_ids:
             raise ValueError('原作引言模式变量不在已绑定的恢复范围。')

@@ -92,14 +92,22 @@ literal source invalidate a table's finite contents.
     calls = {pc:None for pc,i in code.items() if i.mnemonic == 'call'}
     seen_writes,seen_calls = set(),set()
     def union(a,b):
-        return None if a is None or b is None else a|b
+        if a is None or b is None:
+            return None
+        if b <= a:
+            return a
+        if a <= b:
+            return b
+        return a|b
     def record(bank,seen,pc,value):
         bank[pc] = union(bank[pc],value) if pc in seen else value
         seen.add(pc)
     def merge(a,b):
         if len(a[0])!=len(b[0]) or len(a[1])!=len(b[1]):
             raise ValueError('inconsistent candidate frame')
-        return tuple(tuple(union(x,y) for x,y in zip(left,right)) for left,right in zip(a,b))
+        stack = a[0] if a[0]==b[0] else tuple(union(x,y) for x,y in zip(a[0],b[0]))
+        slots = a[1] if a[1]==b[1] else tuple(union(x,y) for x,y in zip(a[1],b[1]))
+        return a if stack is a[0] and slots is a[1] else (stack,slots)
     for entry,first in entries.items():
         argc,local = first.operands['args'],first.operands['locals']
         if not 0<=argc<=127 or not 0<=local<=127:
@@ -109,9 +117,11 @@ literal source invalidate a table's finite contents.
         try:
             while pending:
                 pc,state=pending.pop()
-                if pc in states:
-                    state=merge(states[pc],state)
-                    if state==states[pc]:continue
+                previous=states.get(pc)
+                if previous is not None:
+                    if state==previous:continue
+                    state=merge(previous,state)
+                    if state==previous:continue
                 states[pc]=state
                 i=resolve(pc)
                 if i is None or not i.known or i.warning or i.dirty:

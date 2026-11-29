@@ -51,6 +51,7 @@ class NativeGraphicsImports:
             self.routes[role] = bound
         self.stamps, self.names, self.payloads = {}, {}, {}
         self.references, self.reports = [], []
+        self.normalized_ed_archives = set()
         self.published = False
 
     def _freeze(self, path):
@@ -321,7 +322,7 @@ class NativeGraphicsImports:
             sources[archive] = dict(size=result.source_size, sha256=result.source_sha256)
             outputs[archive] = dict(size=result.output_size, sha256=result.output_sha256)
             self.reports.append(dict(schema=SCHEMA, target_archive=archive,
-                image_resampled=False, source_payload_preserved_exactly=True,
+                image_resampled=False, source_payload_preserved_exactly=archive not in self.normalized_ed_archives,
                 game_name_switch_used=False, streaming=True, **result.validation_dict()))
         self.published = True
         return files, sources, outputs

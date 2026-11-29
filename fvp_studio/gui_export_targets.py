@@ -7,10 +7,9 @@ Do not use title switches, foreign addresses, or source-size guesses.
 from __future__ import annotations
 
 from copy import deepcopy
-from pathlib import Path
 from threading import RLock
 
-from .gui_runtime import GuiRuntimeError, fingerprint
+from .gui_runtime import GuiRuntimeError
 from .gui_scene_export import ExportError
 from .gui_native_scene_export import bind_target, select_hook, SCOPE
 from .native_graphics_imports import NativeGraphicsImports
@@ -26,7 +25,7 @@ from .native_background_blur import NativeBackgroundBlur
 from .native_screen_transition import NativeScreenTransition, METHODS as SCREEN_TRANSITION_METHODS
 from .native_scene_choice_tracks import bind_scene_menu, BRANCH_KINDS as CHOICE_BRANCH_KINDS
 from .native_scene_choice_structure import MAX_NESTING
-from .gui_target_selection import select_source, entry_choices, validate_options
+from .gui_target_selection import bind_runtime_target, select_source, entry_choices, target_input_stamp, validate_options
 from .native_read_session import native_read_session
 
 
@@ -164,16 +163,6 @@ class NativeExportTargetCatalog:
     def __init__(self, runtime):
         self.runtime, self._cache, self._lock = runtime, {}, RLock()
 
-    @staticmethod
-    def _stamp(source):
-        root = Path(source.root)
-        files = tuple(sorted((p.name, fingerprint(p)) for p in root.iterdir()
-            if p.is_file() and p.suffix.casefold() in {".hcb", ".bch", ".exe", ".dll", ".bin"}))
-        registration = tuple(getattr(source, key, None) for key in (
-            "target_script", "target_executable", "target_encoding",
-            "target_analysis_encoding", "target_hook_offset"))
-        return fingerprint(root), registration, files
-
     def info(self, source_id, **options):
         registered = self.runtime._source(source_id)
         # Capability discovery is read-only for every registered target.
@@ -182,25 +171,26 @@ class NativeExportTargetCatalog:
         source = select_source(registered, options)
         cache_key = (source_id, tuple(sorted(options.items())))
         with self._lock:
-            before = self._stamp(source)
+            before = target_input_stamp(source)
             cached = self._cache.get(cache_key)
             if cached and cached[0] == before:
                 return deepcopy(cached[1])
             report = self._inspect(source)
             report["entry_selection"] = entry_choices(registered, options)
-            if before != self._stamp(source):
+            if before != target_input_stamp(source):
                 raise GuiRuntimeError("source_changed", "游戏文件刚发生变化，请重新选择输出游戏。", 409)
             self._cache[cache_key] = before, deepcopy(report)
             if len(self._cache) > 64:
                 self._cache.pop(next(iter(self._cache)))
             return report
 
-    @staticmethod
     @native_read_session()
-    def _inspect(source):
+    def _inspect(self, source):
         from .gui_local_portrait import capability as local_portrait_capability
         report = dict(ok=True, schema=SCHEMA, source=source.id, name=source.name, scope=SCOPE,
             status="unavailable", allowed_features=[], native_motion_channels=[],
+            image_ed=dict(supported=False, modes=[], runtime_verified=False),
+            original_story_restore=dict(supported=False, runtime_verified=False),
             native_raw_motion_channels=[], rotation_degrees_supported=False,
             camera=dict(supported=False, source_size_rule_changed=False, runtime_verified=False),
             background_blur=dict(supported=False, native_preblurred_image=True,
@@ -243,10 +233,9 @@ class NativeExportTargetCatalog:
             encoding_confirmed=False, runtime_verified=False, probe_is_read_only=True,
             writes_game_files=False, standalone_startup=False, chapter_export=False,
             limitations=["测试场景插在原作某句台词前，保留原作开头；不是启动后直接进入测试场景。",
-                "结束后旧剧情图像的恢复尚未接完，请只在新生成的测试副本里使用。",
                 "音乐、音效、配音台词、CG、镜头、模糊、转场和选项按当前游戏版本分别识别。"])
         try:
-            target = bind_target(source)
+            target = bind_runtime_target(self.runtime, source, bind_target)
             anchor = select_hook(target.context, getattr(source, "target_hook_offset", None))
         except ExportError as exc:
             report.update(status="needs_configuration" if exc.code in {
@@ -562,10 +551,23 @@ class NativeExportTargetCatalog:
             except (ValueError, KeyError, OSError) as exc:
                 report["cg"]["message"] = str(exc)
         paired_audio_state = False
-        if screen is not None:
+        try:
+            NativeSceneState(target)
+            paired_audio_state = True
+            report['original_story_restore'].update(supported=True,
+                matching_test_executable_required=True, mode='native_state_pair')
+        except (ValueError, KeyError, OSError) as exc:
+            report['original_story_restore']['message'] = str(exc)
+            report['image_ed']['message'] = str(exc)
+        if paired_audio_state:
+            from .native_image_ed import NativeImageED
             try:
-                NativeSceneState(target)
-                paired_audio_state = True
+                report['image_ed'] = NativeImageED(target).capability()
+                report['allowed_features'].append('image_ed')
+            except (ValueError, KeyError, OSError) as exc:
+                report['image_ed']['message'] = str(exc)
+        if screen is not None and paired_audio_state:
+            try:
                 from .native_parallel_beat import contract as parallel_contract
                 parallel = parallel_contract()
                 actions = []

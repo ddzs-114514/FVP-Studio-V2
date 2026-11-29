@@ -119,7 +119,7 @@ class NativeCGOriginalGraphJournal:
                 or tuple((r['offset'],r['target'],r['expected']) for r in self.calls) != self._calls):
             raise ValueError("原剧情图像记录的变量或原始调用映射已经变化。")
 
-    def _prepare_recorders(self,base):
+    def _prepare_recorders(self,base,*,tint_flags=None):
         """Append native-call wrappers; subclasses may add visual recorders."""
         h = self.handoff
         graph_id = h.table['GraphLoad'][0]
@@ -140,6 +140,10 @@ class NativeCGOriginalGraphJournal:
             code.extend(b'\x10\xfd'+_encode_push(graph,h.source.encoding)+b'\x22')
             next_graph = jump(7)
             code.extend(b'\x10\xfe'+_pop_global(row['resource'])+b'\x09'+_pop_global(row['known']))
+            if tint_flags:
+                # Loading a new sprite resets its RGB. A tint on the previous
+                # contents of this slot must not be applied to the new body.
+                code.extend(b'\x08' + _pop_global(tint_flags[graph]))
             finishes.append(jump(6))
             to(next_graph,len(code))
         to(skip_record,len(code))

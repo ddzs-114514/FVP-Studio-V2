@@ -1,0 +1,46 @@
+FVP Studio V2 0.2.5 — 2026-11-30
+
+This is one normal update from the previous published commit. Freeze explicit
+current product sources before publication; do not mirror development, qa_*,
+user_data, projects, caches, sessions or generated game copies.
+
+Included current changes
+- Desktop local JSON Agent server and CLI: same-user Qt local pipe, per-window
+  discovery, state/version checks, read/select/edit, shared undo/redo, scene and
+  chapter operations, protected save-as/save, and --no-agent opt-out.
+- Portable studio-agent.cmd, root agent guide and usage instructions. Runtime
+  descriptors, window state, projects and command receipts are not distributed.
+- Already-merged PNG transparent_layer/1 fallback alongside opaque_patch/1.
+  Transparent body geometry and full expression-layer replacement retain the
+  author canvas and expression indices; no background baking is introduced.
+  target-native/1 still follows actual target/codec capabilities, not a local
+  runtime-evidence allowlist. Full game/motion compatibility remains unverified.
+- Existing desktop editing/save/export/structure changes, image-credit ED
+  static/scroll handling and relevant target/state/graphics/export dependencies.
+- Current export verification, per-installation read-only pinning and compact
+  repeated diagnostic-report references. No timing/performance gain is claimed
+  from this publication's static checks.
+- Current web GUI, sanitized in the release copy: remove real sample project,
+  machine paths and original-resource demo metadata; preserve current CSS and
+  function inventory. Web/desktop feature synchronization is future work, not
+  newly implemented here. Do not use web to edit desktop-only project features.
+
+Preserved publication boundaries
+Retain GPL-3.0-or-later, public visibility, portable entry points, blank preview,
+package adapters, exact-digest private native recognition, explicit bindings,
+path isolation and refusal to overwrite original or existing test copies.
+Desktop portable fallback remains 18826. Agent entry defaults to this installed
+repository, not a developer's absolute directory. No fonts or venv are bundled.
+Local PNG runtime evidence remains informational and is not shipped.
+Cross-process audio checkpoints remain an unaccepted opt-in experiment; omit
+their implementation, C/H runtime and compiled payload and explicitly reject
+experimental requests. Missing required components never become fake success.
+
+Verification and limits
+Only syntax/dependency/AST/hash/sanitization/staging/remote-tree checks and small
+directly related checks are performed. JavaScript syntax checking does not run
+the GUI. No smoke or extensive regression, UI refresh, service reload, Agent
+window connection, original-game scan/read/export/launch or project write occurs.
+Historical source/offscreen/Agent/pixel results are not this run's runtime tests.
+Source availability is not a blanket native ED, PNG, audio, save/load or all-game
+acceptance claim. Other chats' files and cleanup work remain untouched.

@@ -314,7 +314,8 @@ class NativePortraitScene:
             self.output.extend(self.syscall("PrimSetDraw",[self.prim(actor),self.push(False)]))
             self.start(actor,"r",self.motion.compile("r",self.prim(actor),(0,native_rotation,1,1,True)))
             self.join(actor,"r")
-            self.output.extend(self.syscall("PrimSetDraw",[self.prim(actor),self.push(True)]))
+            # int 1, not push_true: the engine ignores non-int PrimSetDraw values.
+            self.output.extend(self.syscall("PrimSetDraw",[self.prim(actor),self.push(1)]))
         self.record_loaded_actor(event,fields,body,face,body_ref,report)
         if parallel is not None:
             self.states[actor].update(parallel_state)

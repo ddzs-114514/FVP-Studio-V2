@@ -23,10 +23,11 @@ import struct
 import subprocess
 
 from .gui_native_preflight import SceneBuilder, checksum
+from .native_export_report import write_native_report
 from .gui_cg_stage_handoff import POSE_KIND
 from .gui_runtime import fingerprint
 from .gui_scene_export import ExportError, new_target, now, TARGET_ENCODINGS
-from .gui_target_selection import OPTION_FIELDS, select_source
+from .gui_target_selection import OPTION_FIELDS, bind_runtime_target, select_source
 from .hcb import normalize_encoding, parse_bytes
 from .hoshimemo_scene_hook import _compile_inserted_dialogue
 from .native_scene_candidate import (
@@ -55,17 +56,24 @@ from .gui_intro_program import (KINDS as INTRO_KINDS, PAGE as INTRO_PAGE,
     END as INTRO_END, CAMERA as INTRO_CAMERA, validate_events as validate_intro_events)
 from .native_scene_background_blur import NativeSceneBackgroundBlur
 from .native_scene_particles import NativeSceneParticles
+from .native_image_ed import KIND as IMAGE_ED, NativeImageED, bind_black_background, bind_images
 from .native_screen_transition import NativeSceneScreenTransition
 from .native_scene_choice_tracks import NativeSceneChoiceTracks, KINDS as CHOICE_KINDS
 from .native_scene_cg import NativeSceneCG
 from .gui_native_cg import KINDS as CG_KINDS, validate_opening_cg
 from .native_vm_backend import _binary_script_evidence
 from .performance_compile import sha
-from .performance_install import TEST_PARENT, _robocopy_executable, _safe, inventory
+from .performance_install import (
+    InstallVerificationContext,
+    TEST_PARENT,
+    _robocopy_executable,
+    _safe,
+    inventory,
+)
 
 SCHEMA = "fvp-gui-native-scene-export/1"
 SCOPE = "native_dialogue_hook_new_test_copy"
-FEATURES = {"Scene", "Background", "GuiBackgroundChange", "GuiBackgroundBlur", "GuiParticle", "Text", "Speech", "Wait", "End", "CameraShot", "Transition", "GuiMovie"} | PORTRAIT_KINDS | CHOICE_KINDS | AUDIO_KINDS | INTRO_KINDS
+FEATURES = {"Scene", "Background", "GuiBackgroundChange", "GuiBackgroundBlur", "GuiParticle", "Text", "Speech", "Wait", "End", "CameraShot", "Transition", "GuiMovie", IMAGE_ED} | PORTRAIT_KINDS | CHOICE_KINDS | AUDIO_KINDS | INTRO_KINDS
 CG_EXPORT_KINDS = CG_KINDS
 
 
@@ -238,7 +246,7 @@ def compile_scene(target, program, anchor, *, graphics_imports=None, audio_bindi
                   rotation_contract=None, _cg_memory_only=False, cg_source_targets=None,
                   _cg_threaded_memory_only=False,_cg_original_graph_journal=False,
                   _cg_native_state_bridge_out=None, _scene_native_state_bridge_out=None,
-                  _scene_state_binding=None, checkpoint_test=False):
+                  _scene_state_binding=None, checkpoint_test=False, image_ed=None, ed_assets=None):
     """Emit target-exact calls; raw CG bytecode needs its matching test EXE.
 
     The scene exporter selects the paired native-state route for CG scenes.
@@ -373,6 +381,10 @@ def compile_scene(target, program, anchor, *, graphics_imports=None, audio_bindi
     has_movie = any(e['kind'] == 'GuiMovie' for e in program['events'])
     has_particles = any(e['kind'] == 'GuiParticle' for e in program['events'])
     has_intro = any(e['kind'] in INTRO_KINDS for e in program['events'])
+    has_ed = any(e['kind'] == IMAGE_ED for e in program['events'])
+    if has_ed and (not threaded_state or not isinstance(image_ed, NativeImageED)
+                   or image_ed.target is not target or not ed_assets):
+        raise ExportError('native_ed_state_required', 'ED 图片需要当前目标的图层、文件和恢复接口。')
     has_audio = has_movie or any(e['kind'] in AUDIO_KINDS for e in program['events'])
     try:
         movie_scenes = movie_scene_ids(program,chapter)
@@ -430,6 +442,7 @@ def compile_scene(target, program, anchor, *, graphics_imports=None, audio_bindi
         try:
             cg = NativeSceneCG(target, code, graphics_imports, source_targets=cg_source_targets,
                                use_snapshot_storage=_cg_threaded_memory_only,
+                               **(dict(image_ed_slot=image_ed.slot) if has_ed else {}),
                                use_native_resource_snapshot=(
                                    _cg_native_state_bridge_out is not None),
                                **(dict(use_original_graph_journal=True) if _cg_original_graph_journal else {}))
@@ -508,6 +521,9 @@ def compile_scene(target, program, anchor, *, graphics_imports=None, audio_bindi
                         slot_catalog=scene_state.catalog) if scene_state is not None else {}))
         except (ValueError, KeyError) as exc:
             raise ExportError("native_portraits_not_connected", str(exc)) from exc
+        # 原生 carrier/apply 期间新立绘以默认(左上)坐标渲染；在同一事务内先隐藏，
+        # 作者几何(OP/XY/Z/RS/Alpha)写入后再显式 PrimSetDraw(True)；仅保证发射顺序，实机未验证。
+        portrait_scene.loader.reveal_after_geometry = True
         if screen is not None:
             try:
                 screen.bind_portraits(portrait_scene.loader.assignments.values())
@@ -535,6 +551,9 @@ def compile_scene(target, program, anchor, *, graphics_imports=None, audio_bindi
             scene_state.bind_retained_scene(portrait_scene)
         except (ValueError, KeyError) as exc:
             raise ExportError("native_scene_state_dialogue_rejected", str(exc)) from exc
+    if has_ed and any(e['kind'] == 'Text' or e['kind'] == 'GuiVoiceLine'
+                      and e['speaker_mode'] == 'narration' for e in program['events']):
+        image_ed.save_speaker(code, (cg or scene_state).snapshot_storage)
     if has_audio:
         try:
             audio_events = program['events']
@@ -802,8 +821,14 @@ def compile_scene(target, program, anchor, *, graphics_imports=None, audio_bindi
                 portrait_scene.join()
             if blur:
                 blur.clear()
-            path = _safe(Path(event["archive"]), file=True, independent=False)
-            if graphics_imports is not None:
+            generated_black = event == {'kind': 'Background', 'generated': 'ed_black'}
+            path = None if generated_black else _safe(Path(event["archive"]), file=True, independent=False)
+            if generated_black:
+                if not has_ed or graphics_imports is None:
+                    raise ExportError('invalid_ed_background', '独立 ED 的黑底需要目标画幅和原生素材路由。')
+                reference = bind_black_background(graphics_imports, image_ed.viewport)
+                archive, name = reference['target_archive'], reference['target_resource_name']
+            elif graphics_imports is not None:
                 try:
                     reference = graphics_imports.bind("background", path, event["resource"])
                 except ValueError as exc:
@@ -820,7 +845,7 @@ def compile_scene(target, program, anchor, *, graphics_imports=None, audio_bindi
                 raise ExportError("invalid_resource_route", "背景不在目标游戏的原生加载路由中。")
             if reference["kind"] != 0 or reference["frame_count"] != 1:
                 raise ExportError("unsupported_background", "通用输出目前只支持完整单帧背景。")
-            if path.parent == target.root:
+            if path is not None and path.parent == target.root:
                 stamps[path.name] = fingerprint(path)
             duration = event.get("duration_ms", 0)
             try:
@@ -838,7 +863,11 @@ def compile_scene(target, program, anchor, *, graphics_imports=None, audio_bindi
                 camera.restore_current()
             references.append(reference)
             if blur:
-                blur.background_loaded(event, dict(reference, target_archive=archive, target_resource_name=name))
+                if generated_black:
+                    # A generated matte has no registered blurred partner.
+                    blur.background = None
+                else:
+                    blur.background_loaded(event, dict(reference, target_archive=archive, target_resource_name=name))
             if choices:
                 choices.background_loaded(dict(target_archive=archive, target_resource_name=name))
             if cg:
@@ -920,6 +949,10 @@ def compile_scene(target, program, anchor, *, graphics_imports=None, audio_bindi
                 speaker = matches[0]
             if kind == INTRO_PAGE:
                 intro.begin()
+            nameless_ed_line = bool(has_ed and image_ed.name_snapshot and speaker == 'narration'
+                                    and kind != INTRO_PAGE)
+            if nameless_ed_line:
+                code.extend(image_ed.reset_name)
             payload, dialogue_report = _compile_inserted_dialogue(context.document,
                 context.dialogue_profile, [dict(line_id=event["line_id"],
                     speaker_id=speaker, text=event["text"], voice_id=None)],
@@ -943,8 +976,15 @@ def compile_scene(target, program, anchor, *, graphics_imports=None, audio_bindi
                 cg.finish_exit_line()
             lines += 1
             details = dict(native_dialogue=dialogue_report)
+            if nameless_ed_line:
+                details['ed_narration_name_cleared'] = True
             if index in cg_line_ends:
                 details['cg_exit_completed_after_line'] = True
+        elif kind == IMAGE_ED:
+            try:
+                details = dict(image_ed=image_ed.emit(code, event, ed_assets))
+            except (ValueError, KeyError) as exc:
+                raise ExportError('native_image_ed_rejected', str(exc)) from exc
         elif kind == 'GuiMovie':
             try:
                 movie.emit(event, audio, event_index=index)
@@ -1002,6 +1042,8 @@ def compile_scene(target, program, anchor, *, graphics_imports=None, audio_bindi
                 audio.finish()
             if particles:
                 particles.finish()
+            if has_ed:
+                image_ed.restore_speaker(code)
             details = dict(allocated_portraits_cleared=bool(portrait_scene),
                 allocated_cg_cleared=bool(cg), script_state_restored=bool(portrait_scene or camera or blur or screen or intro))
         else:
@@ -1024,8 +1066,8 @@ def compile_scene(target, program, anchor, *, graphics_imports=None, audio_bindi
             screen.finish_parallel()
             details['native_background_fade_completed'] = True
         events.append(dict(event_index=index, kind=kind, byte_range=[before, len(code)], **details))
-    if not lines and not movie:
-        raise ExportError("missing_dialogue", "测试场景需要至少一句台词作为可见的停留点。")
+    if not lines and not movie and not has_ed:
+        raise ExportError("missing_dialogue", "测试场景需要台词、影片或图片字幕 ED 作为可见的停留点。")
     patch = anchor["patch"]
     offset, expected = int(patch["patch_offset"]), bytes.fromhex(patch["expected_hex"])
     replay = bytes.fromhex(patch["replay_hex"])
@@ -1093,6 +1135,9 @@ def compile_scene(target, program, anchor, *, graphics_imports=None, audio_bindi
         report["native_camera"] = camera.report()
         report.update(original_visual_state_inherited=False, original_engine_resources_restored=False)
         report["limitations"].append("镜头使用目标原生运动和参考景深；尚未实机确认旧剧情接回后的完整画面恢复。")
+    if has_ed:
+        report['image_ed'] = dict(image_ed.capability(), overlay_slot=image_ed.slot,
+            resources=list(ed_assets.values()), scene_export_connected=True)
     if intro:
         report['native_intro'] = intro.report()
         report['limitations'].append('引言按明确选择的原作样式输出；网页字号、淡入淡出和每字毫秒数不换算成原生参数。')
@@ -1174,7 +1219,8 @@ def compile_scene(target, program, anchor, *, graphics_imports=None, audio_bindi
             except (ValueError,KeyError) as exc:
                 raise ExportError('native_cg_state_bridge_rejected',str(exc)) from exc
             _cg_native_state_bridge_out.update(executable=bridge.executable,report=bridge_report)
-            report.update(native_cg_state_bridge=bridge_report,output=dict(hcb_sha256=sha(payload)))
+            report.update(native_cg_state_bridge=bridge_report,output=dict(hcb_sha256=sha(payload)),
+                          original_scene_native_restore_connected=True)
             if audio:
                 audio.link_resume(bridge_report)
     if scene_state is not None:
@@ -1265,7 +1311,7 @@ def bind_cg_sources(runtime, target, events):
         if source.root != root:
             raise ExportError("cg_source_mismatch", "CG 素材不属于选择的来源游戏，请重新选择素材。")
         if key not in bound:
-            bound[key] = target if root == target.root else bind_target(source)
+            bound[key] = target if root == target.root else bind_runtime_target(runtime, source, bind_target)
     return bound
 
 
@@ -1322,7 +1368,7 @@ class NativeSceneExporter:
             # before costly discovery. Use the request's exact local target
             # selection, then reuse that SAME target for the final compiler.
             if "target" not in bound:
-                bound["target"] = bind_target(source_for_request(self.runtime, request))
+                bound["target"] = bind_runtime_target(self.runtime, source_for_request(self.runtime, request), bind_target)
             if "rotation" not in bound:
                 bound["rotation"] = NativeRotationDegrees(bound["target"])
             return bound["rotation"](degrees)
@@ -1348,10 +1394,15 @@ class NativeSceneExporter:
         require_audio_program(checkpoint_test, program['events'])
         source = source_for_request(self.runtime, request)
         update("compiling", "正在按目标游戏的原生调用生成场景…")
-        target = bound.get("target") or bind_target(source)
+        target = bound.get("target") or bind_runtime_target(self.runtime, source, bind_target)
         anchor = select_hook(target.context, getattr(source, "target_hook_offset", None))
         builder.resources.check_unchanged()
         backend = target.context.abi.native_background_backend
+        has_ed = any(e['kind'] == IMAGE_ED for e in program['events'])
+        try:
+            image_ed = NativeImageED(target) if has_ed else None
+        except (ValueError, KeyError, OSError) as exc:
+            raise ExportError('native_image_ed_unavailable', str(exc)) from exc
         portrait_record = target.discovery.get("profile_seed", {}).get("native_symbols", {}).get("portrait_dispatcher")
         portrait_routes = ({portrait_record["resource_namespace"].rstrip("/\\").casefold() + ".bin": None}
                            if portrait_record else {})
@@ -1368,20 +1419,28 @@ class NativeSceneExporter:
             cg_sources = bind_cg_sources(self.runtime, target, program["events"])
             native_state={}
         scene_state, restore_pending = None, None
-        visual_kinds = PORTRAIT_KINDS | AUDIO_KINDS | INTRO_KINDS | {"Background", "GuiBackgroundChange", "GuiBackgroundBlur", "GuiParticle", "CameraShot", "Transition", "GuiMovie"}
+        visual_kinds = PORTRAIT_KINDS | AUDIO_KINDS | INTRO_KINDS | {"Background", "GuiBackgroundChange", "GuiBackgroundBlur", "GuiParticle", "CameraShot", "Transition", "GuiMovie", IMAGE_ED}
         ordinary_state_requested = (checkpoint_test or _scene_native_state_candidate is True or
             _scene_native_state_candidate is None and isinstance(target, BoundTarget)
             and any(e['kind'] in visual_kinds for e in program['events']))
+        restore_required = isinstance(target, BoundTarget) and ordinary_state_requested
         if not _cg_native_state_candidate and ordinary_state_requested:
             from .native_scene_state import NativeSceneState
             try:
-                scene_state = NativeSceneState(target)
+                scene_state = NativeSceneState(target, **(dict(image_ed_slot=image_ed.slot) if has_ed else {}))
                 native_state = {}
             except (ValueError, KeyError) as exc:
                 restore_pending = str(exc)
-        if (self.requires_paired_scene_state or checkpoint_test) and scene_state is None and not _cg_native_state_candidate:
-            raise ExportError("native_chapter_state_required", "此目标尚不能完整接通章节的原生状态保存／恢复。" + (restore_pending or ""))
+        if (self.requires_paired_scene_state or checkpoint_test or restore_required) and scene_state is None and not _cg_native_state_candidate:
+            raise ExportError("native_chapter_state_required" if self.requires_paired_scene_state else "native_story_restore_unavailable",
+                "此入口无法恢复片段前的原作画面。" + (restore_pending or ""))
         imports=NativeGraphicsImports(target.root,import_routes)
+        ed_assets = None
+        if has_ed:
+            try:
+                ed_assets = bind_images(self.runtime, target, imports, program['events'])
+            except (ValueError, KeyError, OSError) as exc:
+                raise ExportError('native_image_ed_resource', str(exc)) from exc
         audio_bindings = movie_bindings = None
         if any(e['kind'] in AUDIO_KINDS | {'GuiMovie'} for e in program['events']):
             try:
@@ -1402,12 +1461,14 @@ class NativeSceneExporter:
             if scene_state is not None else {})
         if checkpoint_test:
             compile_options['checkpoint_test'] = True
+        if has_ed:
+            compile_options.update(image_ed=image_ed, ed_assets=ed_assets)
         try:
             payload, report, resource_stamps = compile_scene(target, program, anchor, graphics_imports=imports,
                 audio_bindings=audio_bindings, movie_bindings=movie_bindings,
                 rotation_contract=bound.get("rotation"), **compile_options)
         except ExportError as exc:
-            if (checkpoint_test or scene_state is None or self.requires_paired_scene_state or audio_bindings is not None
+            if (restore_required or checkpoint_test or scene_state is None or self.requires_paired_scene_state or audio_bindings is not None
                     or any(e['kind'] == 'GuiParticle' for e in program['events'])):
                 raise
             # This is an optional restoration enhancement, not an authored
@@ -1419,8 +1480,18 @@ class NativeSceneExporter:
             payload, report, resource_stamps = compile_scene(target, program, anchor, graphics_imports=imports,
                 rotation_contract=bound.get("rotation"))
         if native_state is not None:
+            state_bridge = native_state.get('report') or {}
+            if not all(state_bridge.get(k) is True for k in ('script_linked', 'primitive_runtime_values_snapshot',
+                       'parts_pixel_restore_uses_original_native_select', 'resource_commands_replayed_before_native_state_restore',
+                       'native_state_restored_before_renderer_frame_and_callback_release')):
+                raise ExportError('native_story_restore_unavailable', '原作立绘的图层、表情或恢复顺序未完成配对。')
             report.update(memory_only=False, rehearsal_copy_ready=True,
                 native_state_test_copy_candidate=True)
+            report['original_story_restore'] = dict(mode='native_state_pair', connected=True,
+                matching_test_executable_required=True, runtime_verified=False)
+            report['limitations'] = [message for message in report['limitations']
+                if '旧剧情画面重建、音乐和章节交接仍需补齐' not in message
+                and '尚未重建旧剧情的图像资源' not in message]
             if _cg_native_state_candidate:
                 report['cg_export_mode'] = "target_native_calls_matched_executable_new_copy"
                 report["native_cg"].update(scene_export_connected=True,
@@ -1486,9 +1557,11 @@ class NativeSceneExporter:
                 stream.write(native_state["executable"])
             report["native_state_test_copy_candidate"]=True
         for name, value in (("project.json", request["document"]), ("request.json", request),
-                            ("program.json", program), ("report.json", report)):
+                            ("program.json", program)):
             with (folder / name).open("x", encoding="utf-8") as stream:
                 json.dump(value, stream, ensure_ascii=False, indent=2, allow_nan=False)
+        with (folder / "report.json").open("x", encoding="utf-8") as stream:
+            write_native_report(report, stream)
         warnings = [i for i in builder.issues if i["level"] in {"warn", "warning"}]
         warnings.append(dict(level="warn", code="native_story_hook_rehearsal", scene_id=scene["id"],
             message="当前是原生剧情接入测试副本，不是独立开机试演；到指定台词播放，结束后接回原剧情。"))
@@ -1608,115 +1681,119 @@ class NativeSceneExporter:
             raise ExportError("copy_failed", "复制未完成；已保留新目录，没有写入原作。")
         update("checking_copy", "正在确认测试副本文件…")
         _safe(target)
-        copied = inventory(target, True)
-        if copied != original:
-            raise ExportError("copy_changed", "测试副本复制不完整，没有安装场景；目录已保留。")
-        protect()
-        for process in psutil.process_iter(["exe"]):
-            try:
-                exe = process.info.get("exe")
-                if exe and target in Path(exe).resolve().parents:
-                    raise ExportError("game_running", "新副本正在运行，已停止写入。")
-            except psutil.NoSuchProcess:
-                continue
-            except psutil.AccessDenied as exc:
-                raise ExportError("process_unknown", "无法确认新副本运行状态，已停止写入。") from exc
-        destination = _safe(target / built.target.script, file=True)
-        original_script = destination.read_bytes()
-        if sha(original_script) != built.report["source"]["hcb_sha256"]:
-            raise ExportError("copy_changed", "新副本中的脚本发生变化，已停止写入。")
-        # Prepare and verify every replacement before changing anything.
-        # Imported movies, additive BINs and the matching native EXE commit before the referring
-        # HCB, which commits LAST. If a
-        # later step fails, this copy retains complete original-file backups.
-        replacements = []
-        staged_inventory = dict(original)
-        movie_additions = []
-        for name, path in sorted(built.movie_files.items()):
-            destination = target/name
-            if destination.exists() or destination.is_symlink():
-                raise ExportError('movie_name_conflict', '测试副本已有同名影片，不覆盖原文件。')
-            staged = target/('.fvp-new-movie-' + secrets.token_hex(8))
-            with _safe(Path(path), file=True).open('rb') as incoming, staged.open('xb') as outgoing:
-                shutil.copyfileobj(incoming, outgoing, 1024 * 1024)
-            if _file_identity(staged) != movie_outputs[name]:
-                raise ExportError('candidate_changed', '影片暂存文件与生成结果不一致。')
-            staged_inventory[staged.name] = movie_outputs[name]
-            movie_additions.append((name, destination, staged, movie_outputs[name]))
-        for name in [*sorted(built.archive_files),
-                     *([built.target.executable] if paired_state else []),built.target.script]:
-            destination = _safe(target / name, file=True)
-            # Some FVP engines load the first FindFirstFile("*.hcb") result.
-            # A leading dot does not hide a backup from that wildcard: keep
-            # backups out of every native script/archive/executable suffix.
-            backup = target / (".fvp-original-" + name + ".bak")
-            staged = target / (".fvp-new-" + secrets.token_hex(8))
-            generated=(built.payload if name==built.target.script else
-                       built.native_executable if paired_state and name==built.target.executable else None)
-            output_identity = (dict(size=len(generated), sha256=sha(generated))
-                               if generated is not None else archive_outputs[name])
-            with destination.open("rb") as incoming, backup.open("xb") as outgoing:
-                shutil.copyfileobj(incoming, outgoing, 1024 * 1024)
-            if _file_identity(backup) != original[name]:
-                raise ExportError("copy_changed", "新副本的原文件备份不完整，已停止安装。")
-            with staged.open("xb") as stream:
-                if generated is not None:
-                    stream.write(generated)
-                else:
-                    with _safe(Path(built.archive_files[name]), file=True).open("rb") as incoming:
-                        shutil.copyfileobj(incoming, stream, 1024 * 1024)
-            if _file_identity(staged) != output_identity:
-                raise ExportError("candidate_changed", "安装暂存文件与生成结果不一致。")
-            staged_inventory[backup.name], staged_inventory[staged.name] = original[name], output_identity
-            replacements.append((name, destination, backup, staged, output_identity))
-        script_backup = next(row[2] for row in replacements if row[0] == built.target.script)
-        checkpoint_result = {CHECKPOINT_FIELD: deepcopy(built.report[CHECKPOINT_FIELD])} if CHECKPOINT_FIELD in built.report else {}
-        record = dict(schema=SCHEMA, scope=SCOPE, status="prepared", source_root=str(root),
-            target_root=str(target), candidate_directory=str(folder), script=built.target.script,
-            executable=built.target.executable, project_file=str(folder / "project.json"),
-            scene_id=built.report["scene_id"], document_sha256=built.report["document_sha256"],
-            original_unchanged=True, runtime_verified=False, standalone_startup=False,
-            copy_file_count=len(copied), copy_all_sha256_equal=True, copy_all_files_single_link=True,
-            source_script_sha256=sha(original_script), output_script_sha256=sha(built.payload),
-            original_script_backup=str(script_backup), hook=built.report["hook"]["dialogue"],
-            resource_archives=deepcopy(archives),
-            movie_imports=deepcopy(movie_imports),
-            original_file_backups={name: str(backup) for name, _, backup, _, _ in replacements},
-            **checkpoint_result)
-        original_story_restore = dict(mode="native_state_pair" if paired_state else "legacy_restore_pending",
-            connected=paired_state, runtime_verified=False, matching_test_executable_required=paired_state)
-        record['original_story_restore'] = original_story_restore
-        if paired_state:
-            record.update(native_state_bridge=deepcopy(bridge),native_state_test_copy=True,
-                original_executable_backup=str(next(row[2] for row in replacements
-                                                   if row[0]==built.target.executable)))
-        with (folder / "copy-install-prepared.json").open("x", encoding="utf-8") as stream:
-            json.dump(record, stream, ensure_ascii=False, indent=2)
-        protect()
-        if inventory(target, True) != staged_inventory:
-            raise ExportError("copy_changed", "安装前新副本发生变化，备份和生成文件已保留。")
-        update("installing", "正在把场景放入新副本…", output=partial)
-        expected = dict(staged_inventory)
-        for name, destination, staged, identity in movie_additions:
+        with InstallVerificationContext(target) as verification:
+            copied = inventory(target, True)
+            if copied != original:
+                raise ExportError("copy_changed", "测试副本复制不完整，没有安装场景；目录已保留。")
             protect()
-            if destination.exists() or destination.is_symlink() or _file_identity(staged) != identity:
-                raise ExportError('copy_changed', '安装期间影片位置或内容发生变化，已停止。')
-            # This installer requires Windows/robocopy. Windows rename rejects
-            # an existing destination, unlike replace: never clobber a movie.
-            os.rename(staged, destination)
-            expected.pop(staged.name)
-            expected[name] = identity
-        for name, destination, backup, staged, identity in replacements:
+            for process in psutil.process_iter(["exe"]):
+                try:
+                    exe = process.info.get("exe")
+                    if exe and target in Path(exe).resolve().parents:
+                        raise ExportError("game_running", "新副本正在运行，已停止写入。")
+                except psutil.NoSuchProcess:
+                    continue
+                except psutil.AccessDenied as exc:
+                    raise ExportError("process_unknown", "无法确认新副本运行状态，已停止写入。") from exc
+            destination = _safe(target / built.target.script, file=True)
+            original_script = destination.read_bytes()
+            if sha(original_script) != built.report["source"]["hcb_sha256"]:
+                raise ExportError("copy_changed", "新副本中的脚本发生变化，已停止写入。")
+            # Prepare and verify every replacement before changing anything.
+            # Imported movies, additive BINs and the matching native EXE commit before the referring
+            # HCB, which commits LAST. If a
+            # later step fails, this copy retains complete original-file backups.
+            replacements = []
+            staged_inventory = dict(original)
+            movie_additions = []
+            for name, path in sorted(built.movie_files.items()):
+                destination = target/name
+                if destination.exists() or destination.is_symlink():
+                    raise ExportError('movie_name_conflict', '测试副本已有同名影片，不覆盖原文件。')
+                staged = target/('.fvp-new-movie-' + secrets.token_hex(8))
+                with _safe(Path(path), file=True).open('rb') as incoming, staged.open('xb') as outgoing:
+                    shutil.copyfileobj(incoming, outgoing, 1024 * 1024)
+                if verification.file_identity(staged, _file_identity) != movie_outputs[name]:
+                    raise ExportError('candidate_changed', '影片暂存文件与生成结果不一致。')
+                staged_inventory[staged.name] = movie_outputs[name]
+                movie_additions.append((name, destination, staged, movie_outputs[name]))
+            for name in [*sorted(built.archive_files),
+                         *([built.target.executable] if paired_state else []),built.target.script]:
+                destination = _safe(target / name, file=True)
+                # Some FVP engines load the first FindFirstFile("*.hcb") result.
+                # A leading dot does not hide a backup from that wildcard: keep
+                # backups out of every native script/archive/executable suffix.
+                backup = target / (".fvp-original-" + name + ".bak")
+                staged = target / (".fvp-new-" + secrets.token_hex(8))
+                generated=(built.payload if name==built.target.script else
+                           built.native_executable if paired_state and name==built.target.executable else None)
+                output_identity = (dict(size=len(generated), sha256=sha(generated))
+                                   if generated is not None else archive_outputs[name])
+                with destination.open("rb") as incoming, backup.open("xb") as outgoing:
+                    shutil.copyfileobj(incoming, outgoing, 1024 * 1024)
+                if verification.file_identity(backup, _file_identity) != original[name]:
+                    raise ExportError("copy_changed", "新副本的原文件备份不完整，已停止安装。")
+                with staged.open("xb") as stream:
+                    if generated is not None:
+                        stream.write(generated)
+                    else:
+                        with _safe(Path(built.archive_files[name]), file=True).open("rb") as incoming:
+                            shutil.copyfileobj(incoming, stream, 1024 * 1024)
+                if verification.file_identity(staged, _file_identity) != output_identity:
+                    raise ExportError("candidate_changed", "安装暂存文件与生成结果不一致。")
+                staged_inventory[backup.name], staged_inventory[staged.name] = original[name], output_identity
+                replacements.append((name, destination, backup, staged, output_identity))
+            script_backup = next(row[2] for row in replacements if row[0] == built.target.script)
+            checkpoint_result = {CHECKPOINT_FIELD: deepcopy(built.report[CHECKPOINT_FIELD])} if CHECKPOINT_FIELD in built.report else {}
+            record = dict(schema=SCHEMA, scope=SCOPE, status="prepared", source_root=str(root),
+                target_root=str(target), candidate_directory=str(folder), script=built.target.script,
+                executable=built.target.executable, project_file=str(folder / "project.json"),
+                scene_id=built.report["scene_id"], document_sha256=built.report["document_sha256"],
+                original_unchanged=True, runtime_verified=False, standalone_startup=False,
+                copy_file_count=len(copied), copy_all_sha256_equal=True, copy_all_files_single_link=True,
+                source_script_sha256=sha(original_script), output_script_sha256=sha(built.payload),
+                original_script_backup=str(script_backup), hook=built.report["hook"]["dialogue"],
+                resource_archives=deepcopy(archives),
+                movie_imports=deepcopy(movie_imports),
+                original_file_backups={name: str(backup) for name, _, backup, _, _ in replacements},
+                **checkpoint_result)
+            original_story_restore = dict(mode="native_state_pair" if paired_state else "legacy_restore_pending",
+                connected=paired_state, runtime_verified=False, matching_test_executable_required=paired_state)
+            record['original_story_restore'] = original_story_restore
+            if paired_state:
+                record.update(native_state_bridge=deepcopy(bridge),native_state_test_copy=True,
+                    original_executable_backup=str(next(row[2] for row in replacements
+                                                       if row[0]==built.target.executable)))
+            with (folder / "copy-install-prepared.json").open("x", encoding="utf-8") as stream:
+                json.dump(record, stream, ensure_ascii=False, indent=2)
             protect()
-            if _file_identity(destination) != original[name] or _file_identity(staged) != identity:
-                raise ExportError("copy_changed", "安装期间新副本文件发生变化，已保留备份。")
-            os.chmod(destination, destination.stat().st_mode | stat.S_IWRITE)
-            os.replace(staged, destination)
-            expected.pop(staged.name)
-            expected[name] = identity
-        protect()
-        if inventory(target, True) != expected:
-            raise ExportError("install_failed", "副本安装结果不一致；原始脚本备份已保留。")
+            if inventory(target, True) != staged_inventory:
+                raise ExportError("copy_changed", "安装前新副本发生变化，备份和生成文件已保留。")
+            update("installing", "正在把场景放入新副本…", output=partial)
+            expected = dict(staged_inventory)
+            for name, destination, staged, identity in movie_additions:
+                protect()
+                if destination.exists() or destination.is_symlink() or verification.file_identity(staged, _file_identity) != identity:
+                    raise ExportError('copy_changed', '安装期间影片位置或内容发生变化，已停止。')
+                # This installer requires Windows/robocopy. Windows rename rejects
+                # an existing destination, unlike replace: never clobber a movie.
+                verification.release(staged)
+                os.rename(staged, destination)
+                expected.pop(staged.name)
+                expected[name] = identity
+            for name, destination, backup, staged, identity in replacements:
+                protect()
+                if verification.file_identity(destination, _file_identity) != original[name] or verification.file_identity(staged, _file_identity) != identity:
+                    raise ExportError("copy_changed", "安装期间新副本文件发生变化，已保留备份。")
+                verification.release(destination)
+                verification.release(staged)
+                os.chmod(destination, destination.stat().st_mode | stat.S_IWRITE)
+                os.replace(staged, destination)
+                expected.pop(staged.name)
+                expected[name] = identity
+            protect()
+            if inventory(target, True) != expected:
+                raise ExportError("install_failed", "副本安装结果不一致；原始脚本备份已保留。")
         record["status"] = "installed_not_launched"
         record["installed_files_verified"] = True
         with (folder / "installation.json").open("x", encoding="utf-8") as stream:

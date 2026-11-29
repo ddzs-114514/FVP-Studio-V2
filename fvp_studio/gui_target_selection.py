@@ -3,16 +3,65 @@
 Discovery still proves the selected script/executable/ABI. Choosing a basename
 does not prove compatibility, enable an unsupported feature, or launch it.
 """
+from collections import OrderedDict
 from dataclasses import replace
 from pathlib import Path
+from threading import RLock
 
-from .gui_runtime import GuiRuntimeError
+from .gui_runtime import GuiRuntimeError, fingerprint
 
 
 SCHEMA = "fvp-gui-export-entry/1"
 FILE_OPTIONS = {"target_script": {".hcb", ".bch"}, "target_executable": {".exe"}}
 ENCODINGS = ("shift_jis", "cp932", "gbk", "utf-8")
 OPTION_FIELDS = (*FILE_OPTIONS, "target_encoding")
+
+
+def target_input_stamp(source):
+    root = Path(source.root)
+    registration = tuple(getattr(source, key, None) for key in
+                         (*OPTION_FIELDS, "target_analysis_encoding", "target_hook_offset"))
+    # Startup scripts affect which visible/hidden script pair discovery selects.
+    suffixes = {".hcb", ".bch", ".exe", ".dll", ".bin", ".bat", ".cmd"}
+    files = tuple(sorted((p.name, fingerprint(p)) for p in root.iterdir()
+                         if p.suffix.casefold() in suffixes and p.is_file()))
+    return registration, fingerprint(root), files
+
+
+class TargetBindingCache:
+    """One bounded cache per Studio runtime. Compilers own their extra file stamps."""
+
+    def __init__(self):
+        self._entries = OrderedDict()
+        self._lock = RLock()
+
+    def resolve(self, source, bind):
+        with self._lock:
+            before = target_input_stamp(source)
+            key = (source.id, source.root, before[0])
+            entry = self._entries.get(key)
+            if entry is None or entry[0] != before:
+                self._entries.pop(key, None)
+                target = bind(source)
+                if target_input_stamp(source) != before:
+                    raise GuiRuntimeError("source_changed", "绑定期间游戏文件发生变化，请重新选择。", 409)
+                self._entries[key] = (before, target)
+                if len(self._entries) > 4:
+                    self._entries.popitem(last=False)
+            else:
+                target = entry[1]
+                target.check_unchanged()
+                self._entries.move_to_end(key)
+            # The parsed native documents are read-only. A scene export adds its
+            # own archive stamps, which must never become part of another export.
+            return replace(target, stamps=target.stamps.copy())
+
+
+def bind_runtime_target(runtime, source, bind, fallback=None):
+    cache = getattr(runtime, "target_bindings", None)
+    if not isinstance(cache, TargetBindingCache):
+        cache = fallback
+    return bind(source) if cache is None else cache.resolve(source, bind)
 
 
 def validate_entry_name(value, key):

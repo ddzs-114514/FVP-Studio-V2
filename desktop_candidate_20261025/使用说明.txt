@@ -3,7 +3,7 @@ FVP Studio 桌面候选版 · 使用说明
 这是什么
 ・查看与编辑 FVP 剧本工坊（Studio）的工程 JSON（fvp-story-studio-project/1）：台词与配音、动作、节拍、场景与章节、路线标记、素材登记。
 ・与现行 Studio 各自独立；这里不能改的内容请继续用现行 Studio。
-・用了本地 PNG 立绘或引言「原生呈现」（nativePresentation）的工程要在桌面版编辑，当前网页版不支持。
+・桌面和网页版都可编辑引言的「原生呈现」和本地 PNG 立绘。移交 PNG 工程时请连同 fvp_assets 文件夹一起复制。
 
 打开与界面
 ・双击「启动桌面候选版.bat」，再「文件 → 打开工程…」（Ctrl+O）；也可以把工程 JSON 拖到 BAT 或窗口上。
@@ -77,5 +77,8 @@ FVP Studio 桌面候选版 · 使用说明
 出现问题时
 ・BAT 提示找不到 Python 或 PySide6：本程序只用本文件夹的 .venv，不会自动下载，请联系负责环境的人。
 ・程序出错时 BAT 窗口会停住并显示错误信息，可以截图反馈。
-・图像后端端口：启动时先找本机启动器正在运行的那一个（核对身份通过才用），找不到用 18817；
+・图像后端端口：启动时先找本机启动器正在运行的那一个（核对身份通过才用），找不到用 18826；
   也可以用 main.py --assets-port 端口号 指定（写了就一律用它）。把鼠标停在状态栏「原作图像…」上可以看到端口与来源。
+
+本机 Agent 操作
+・打开工程后，Claude、Codex 或脚本可在本目录运行 .venv\Scripts\python.exe -B desktop_agent_cli.py --list 查找窗口，再运行 desktop_agent_cli.py state 读取状态与命令清单。编辑和撤销会反映在同一桌面窗口。

@@ -14,6 +14,7 @@ from types import MappingProxyType
 from .hcb import HcbDocument
 from .hoshimemo_scene_hook import HoshimemoSceneHookError, _push_global, _pop_global
 from .native_portrait_acceptance import NativePortraitAcceptanceError, _function_spans
+from .portrait_emitter import _encode_string
 
 
 SCHEMA = "fvp-native-script-state-closure/1"
@@ -56,9 +57,27 @@ def validate_native_script_pair(source, analysis, *, runtime_context=None):
                 full_runtime_instruction_parse_claimed=not bool(source.warnings))
 
 
+def _verify_reencoded_literal(span, clean, active, analysis_encoding, literal):
+    """Verify one reviewed push_string and exact bytes on both sides of it."""
+    if literal is not None:
+        offset, text, encoding = literal
+        if span.start <= offset < span.end:
+            original = _encode_string(text, analysis_encoding)
+            translated = _encode_string(text, encoding)
+            index = offset - span.start
+            if (len(original) == len(translated)
+                    and any(i.offset == offset and i.mnemonic == 'push_string' and i.raw == original
+                            for i in span.instructions)
+                    and clean[index:index + len(original)] == original
+                    and active == clean[:index] + translated + clean[index + len(original):]):
+                return
+    raise NativePortraitAcceptanceError("运行／分析脚本的原生状态依赖已漂移。")
+
+
 class NativeScriptStateClosure:
     def __init__(self, source: HcbDocument, analysis: HcbDocument, roots, *,
-                 max_functions=256, max_instructions=131072, runtime_context=None):
+                 max_functions=256, max_instructions=131072, runtime_context=None,
+                 reencoded_literal=None):
         if not isinstance(source, HcbDocument) or not isinstance(analysis, HcbDocument):
             raise NativePortraitAcceptanceError("原生状态检查缺少配对 HCB。")
         if (type(max_functions) is not int or not 1 <= max_functions <= 1024
@@ -82,9 +101,14 @@ class NativeScriptStateClosure:
                 raise NativePortraitAcceptanceError("原生调用指向未确认的函数入口。")
             if len(dependencies) >= max_functions:
                 raise NativePortraitAcceptanceError("原生状态调用链超出限定函数数目。")
-            raw = analysis.original_bytes[span.start:span.end]
-            if source.original_bytes[span.start:span.end] != raw:
-                raise NativePortraitAcceptanceError("运行／分析脚本的原生状态依赖已漂移。")
+            clean = analysis.original_bytes[span.start:span.end]
+            raw = source.original_bytes[span.start:span.end]
+            if raw != clean:
+                _verify_reencoded_literal(span, clean, raw, analysis.encoding, reencoded_literal)
+                offset, text, encoding = reencoded_literal
+                pair_report.update(native_dependencies_require_exact_bytes=False,
+                    verified_reencoded_literal=dict(offset=offset, text=text, encoding=encoding),
+                    all_other_dependency_bytes_exact=True)
             offsets = {x.offset: i for i, x in enumerate(span.instructions)}
             pending, visited, called = [0], set(), set()
             while pending:

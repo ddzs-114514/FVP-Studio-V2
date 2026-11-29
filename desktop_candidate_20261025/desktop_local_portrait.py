@@ -432,7 +432,8 @@ def refs_of(datas):
 
 
 def history_datas(session):
-    """撤销 / 重做记录里的整份工程快照（场景快照不含角色，不用看）。"""
+    """撤销 / 重做记录里的整份工程快照（场景快照不含角色，不用看；'part' 记录只有工程设置 / 章节几个顶层键、
+    不含角色，前后的角色与相邻记录 / 当前工程相同，也不用看）。"""
     out = []
     for e in list(session.undo_stack) + list(session.redo_stack):
         if e.get('project'):

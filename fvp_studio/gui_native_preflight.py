@@ -241,7 +241,12 @@ class SceneBuilder:
                   bg_values(k, f) if k in BG_KINDS else
                   blur_values(k, f) if k in BLUR_KINDS else
                   cg_event_values(k, f) if k in CG_KINDS else values(k, f))
-        if kind in INTRO_KINDS:
+        if kind == 'Background' and self.native_export_target and fields == {'generated': 'ed_black'}:
+            parsed = fields
+        elif kind == 'GuiImageED' and self.native_export_target:
+            from .native_image_ed import event_values as ed_values
+            parsed = ed_values(fields or {})
+        elif kind in INTRO_KINDS:
             if not self.native_export_target:
                 raise ValueError('引言与跨页镜头须使用当前目标绑定的原生输出。')
             parsed = intro_values(kind, fields or {})
@@ -310,7 +315,16 @@ class SceneBuilder:
             movie_only = (self.native_export_target and not self.scene.get('actors')
                 and isinstance(self.scene.get('beats'), list) and self.scene['beats']
                 and all(isinstance(b, dict) and b.get('kind') == 'movie' for b in self.scene['beats']))
-            if setup.get("bg") is None and not movie_only:
+            beats = self.scene.get('beats')
+            ed_stage = (self.native_export_target and not self.scene.get('actors') and not opening_cg
+                and isinstance(beats, list)
+                and all(isinstance(b, dict) and (b.get('kind') == 'ed' or
+                    (b.get('kind') == 'line' and b.get('speaker') == 'narration'
+                     and not b.get('actions'))) for b in beats)
+                and any(b.get('kind') == 'ed' for b in beats))
+            if setup.get("bg") is None and ed_stage:
+                self.add("Background", dict(generated="ed_black"))
+            elif setup.get("bg") is None and not movie_only:
                 self.issue("error", "missing_background", "独立立绘舞台必须指定原作背景，不猜测原作当前背景", field="setup.bg")
             elif setup.get('bg') is not None:
                 self.background(setup["bg"])
@@ -373,7 +387,7 @@ class SceneBuilder:
             self.location = {}
             from .gui_audio_program import KINDS as AUDIO_KINDS
             schema = (TRACK_PROGRAM_SCHEMA if any(e["kind"] in TRACK_KINDS for e in self.events)
-                      else CG_PROGRAM_SCHEMA if any(e["kind"] in CG_KINDS | AUDIO_KINDS | ACTOR_KINDS | BG_KINDS | BLUR_KINDS | SWAY_KINDS | INTRO_KINDS | {'GuiMovie', 'GuiParticle'} for e in self.events)
+                      else CG_PROGRAM_SCHEMA if any(e["kind"] in CG_KINDS | AUDIO_KINDS | ACTOR_KINDS | BG_KINDS | BLUR_KINDS | SWAY_KINDS | INTRO_KINDS | {'GuiMovie', 'GuiParticle', 'GuiImageED'} for e in self.events)
                       else PROGRAM_SCHEMA)
             return dict(schema=schema, source_root=str(self.root), title=title, events=self.events,
                 **(dict(native_parallel_swaps=self.native_parallel_swaps) if self.native_parallel_swaps else {}),
@@ -799,8 +813,12 @@ class SceneBuilder:
         allowed |= {"speaker", "text", "voice"} if kind == "line" else {"method", "dur", "mask"} if kind == "transition" else {"prompt", "options", "merge"} if kind == "choice" else set()
         if kind == 'intro':
             allowed |= {'text', 'nativePresentation'} | INTRO_PREVIEW_FIELDS
+        elif kind == 'ed':
+            allowed |= {'image', 'mode', 'dur'}
+            if not self.native_export_target:
+                raise ValueError('图片字幕 ED 请使用目标绑定的场景或章节导出。')
         self.check_fields(beat, allowed, "节拍")
-        if kind not in ("line", "wait", "transition", "choice", 'intro'):
+        if kind not in ("line", "wait", "transition", "choice", 'intro', 'ed'):
             self.issue("error", "unsupported_beat", "当前支持台词、等待、整幕转场和场景内选项", field="kind")
             return
         if kind == 'intro':
@@ -1209,6 +1227,11 @@ class SceneBuilder:
             self.add(INTRO_PAGE, dict(line_id=beat['id'], text=beat['text'],
                 native_presentation=beat['nativePresentation']))
             self.intro_active = True
+        elif kind == 'ed':
+            images = object_only(self.project.get('externalGraphics', {}), '图片登记')
+            key = ident(beat.get('image'), 'ED 图片')
+            self.add('GuiImageED', dict(image=images.get(key), mode=beat.get('mode'),
+                                        duration_ms=beat.get('dur')))
         elif kind == "line":
             self.line(beat["id"], beat.get("speaker"), beat.get("text"), beat.get("voice"))
         elif kind == "choice":

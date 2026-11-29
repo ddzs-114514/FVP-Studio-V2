@@ -10,13 +10,17 @@ from .gui_native_preflight import MAX_BYTES
 from .gui_preflight_server import GuiPreflightHandler, GuiPreflightServer, PreflightRuntime, unique_object
 from .gui_runtime import API_ROOT, GuiRuntimeError, load_sources
 from .gui_scene_export import (CONTRACT_SCHEMA, SCOPE, ExportJobs, SceneExporter, TARGET_ENCODINGS)
-from .gui_target_selection import SCHEMA as ENTRY_SCHEMA, FILE_OPTIONS, OPTION_FIELDS
+from .gui_target_selection import SCHEMA as ENTRY_SCHEMA, FILE_OPTIONS, OPTION_FIELDS, TargetBindingCache
 from .native_scene_choice_structure import MAX_NESTING
 from .native_screen_transition import METHODS as SCREEN_TRANSITION_METHODS
 from .camera_zoom_limits import zoom_range
 
 
 class ExportRuntime(PreflightRuntime):
+    def __init__(self, sources):
+        super().__init__(sources)
+        self.target_bindings = TargetBindingCache()
+
     def export_target_info(self, source_id, **options):
         from .gui_export_targets import NativeExportTargetCatalog
         # Runtime construction remains cheap; inspect only the target the
@@ -90,6 +94,7 @@ class ExportRuntime(PreflightRuntime):
                     rotation_conversion_binding="target_registered_R_field_and_renderer_import",
                     alpha_binding="target_native_parameter_flow_and_cache_writes"),
                 original_portrait_images_restored=False,
+                original_portrait_restore_by_target=True, image_ed_by_target=True,
                 registration_only=True, bind_on_export=True,
                 job_target_field="target_source",
                 standalone_startup=False, chapter_export=True, runtime_verified=False))

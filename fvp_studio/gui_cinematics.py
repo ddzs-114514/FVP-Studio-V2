@@ -70,7 +70,7 @@ class GuiCinematics:
         rows = [r for r in self._entries(source) if query.casefold() in r['resource'].casefold()]
         return dict(ok=True, schema=SCHEMA, source=sid, total=len(rows), offset=offset, limit=limit,
             items=rows[offset:offset+limit], read_only=True, native_export=False,
-            notice='影片目录仅供只读选取；游戏输出以目标能力和场景导出结果为准，ED 图片字幕尚未接入。')
+            notice='影片目录供选材使用。图片字幕 ED 可从已登记的背景或 CG 选图，导出取决于所选游戏的能力。')
 
     def resolve(self, sid, resource, expected=None):
         source = self.source(sid)

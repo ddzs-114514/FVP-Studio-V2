@@ -171,12 +171,54 @@ def has_intro(sc):
                for b in all_beats(sc))
 
 
+def ed_beats(sc):
+    """场景里的图片字幕 ED 节拍（含所有选项分支，展开与否都算；同 sceneHasEd）。"""
+    return [b for b in all_beats(sc) if b.get('kind') == 'ed']
+
+
+def ed_problem(P, sids, ti, nm):
+    """图片字幕 ED 的导出门禁（目标能力 image_ed）：'' ＝可以。只认这一款能力回应的 image_ed.supported＝true，
+    不把目标可用当作支持 ED；缺图 / 图片登记不在 / 不是原作背景或 CG / 这款不支持的显示方式 / 时长无效 → 说明原因（不自动修改）。
+    来源图片与画布由后端核对；runtime_verified 是验收状态（布尔即可）。独立 ED 场景不需要台词、背景与角色。"""
+    scenes = [P.scenes[s] for s in sids if s in P.scenes and ed_beats(P.scenes[s])]
+    if not scenes:
+        return ''
+    cap = ti.get('image_ed') if _obj(ti) else None
+    if not _obj(cap) or not isinstance(cap.get('supported'), bool):
+        return f'图片字幕 ED：还没有读到「{nm}」的 ED 能力（后台需重载后点「重新读取能力」），工程可以保存'
+    if cap['supported'] is not True:
+        msg = cap.get('message') if _str(cap.get('message')) else ''
+        return f'图片字幕 ED：「{nm}」现在还不能输出' + (f'（{M.trunc(msg.strip(), 50)}）' if msg.strip() else '') + '，工程可以保存'
+    modes = cap.get('modes')
+    if (not isinstance(modes, list) or not modes or any(m not in M.ED_MODE for m in modes)
+            or not isinstance(cap.get('runtime_verified'), bool)):     # 验收状态：true / false 都可以
+        return f'图片字幕 ED：「{nm}」的能力回应与本程序的约定不一致，现在不能输出'
+    xg = P.external_graphics if _obj(P.external_graphics) else {}
+    for sc in scenes:
+        tag = f'场景「{M.trunc(sc.get("title") or sc["id"], 12)}」的图片字幕 ED'
+        for b in ed_beats(sc):
+            img, d = b.get('image'), xg.get(b.get('image')) if _str(b.get('image')) else None
+            if not img:
+                return f'{tag}还没选择图片'
+            if not _obj(d):
+                return f'{tag}：图片登记已不在本工程中，请重新选择图片'
+            if d.get('category') not in M.GX_KIND:                      # background / cg
+                return f'{tag}：「{M.trunc(str(d.get("resource") or img), 30)}」不是原作的背景或 CG'
+            if b.get('mode') not in modes:
+                ok = '、'.join(f'「{M.ED_MODE[m]}」' for m in modes)
+                return f'{tag}：「{nm}」不支持「{M.ED_MODE.get(b.get("mode"), b.get("mode"))}」，只能用{ok}'
+            if not M.ed_dur_ok(b.get('dur')):
+                return f'{tag}：时长需要 {M.ED_DUR_MIN}～{M.ED_DUR_MAX} 毫秒的整数（没有自动修改）'
+    return ''
+
+
 def native_scene(sc, project=None):
     """后端会把这个场景交给原生导出（同 SceneExporter.run / ChapterExporter.run 的判断）：顶层有影片、开场 CG、引言 / 持续镜头、
-    needs_native，或（给了 project 时）引用了本地 PNG 身体（同后端 scene_has_local：初始在场、入场、换装，含未展开分支）。"""
+    图片字幕 ED（含分支，走目标绑定的单场景 / 整章入口）、needs_native，
+    或（给了 project 时）引用了本地 PNG 身体（同后端 scene_has_local：初始在场、入场、换装，含未展开分支）。"""
     top_movie = isinstance(sc.get('beats'), list) and any(_obj(b) and b.get('kind') == 'movie' for b in sc['beats'])
     opening_cg = _obj(sc.get('setup')) and sc['setup'].get('cg') is not None
-    if top_movie or opening_cg or has_intro(sc) or needs_native(sc):
+    if top_movie or opening_cg or has_intro(sc) or ed_beats(sc) or needs_native(sc):
         return True
     if project is None:
         return False
@@ -334,7 +376,7 @@ def plan(P, kind, sid, caps):
     if kind == 'scene':
         if sx['scene']:
             return no(SX_WHY[sx['scene']])
-        # 其他游戏，或星空场景含影片 / 开场 CG / 点头 / 粒子 / 原作遮罩 / 带转场的 CG / 本地 PNG（含未展开分支）：后端走原生导出（scope 不同，要读目标能力）
+        # 其他游戏，或星空场景含影片 / 开场 CG / 点头 / 粒子 / 原作遮罩 / 带转场的 CG / 图片字幕 ED / 本地 PNG（含未展开分支）：后端走原生导出（scope 不同，要读目标能力）
         api, nat, sids = 'scene', gen or native_scene(sc, P.data), [sid]
         if has_movie(sc) and not (sx['mv'] and op_scene(sc)):
             return no('OP 影片要单独成一个场景，并且要后端声明影片输出')
@@ -352,7 +394,7 @@ def plan(P, kind, sid, caps):
             return no(SX_WHY[sx['chapter']])
         if api == 'gchapter' and (sx['scene'] or not sx['gcx']):
             return no(f'输出到「{nm}」的整章：现在的后端还不支持（后台需重载）' if gen else
-                      '这一章含影片、开场 CG、点头、原作遮罩、带转场的 CG 或本地 PNG，要后端声明原生整章才能生成（后台需重载）')
+                      '这一章含影片、开场 CG、点头、原作遮罩、带转场的 CG、图片字幕 ED 或本地 PNG，要后端声明原生整章才能生成（后台需重载）')
         if any(has_movie(s) for s in scenes) and not sx['mv_chap']:
             return no('这一章有 OP 影片：现在的后端还不能把影片放进整章（后台需重载）')
         nat = api == 'gchapter'
@@ -385,6 +427,10 @@ def plan(P, kind, sid, caps):
             out['ti'] = j
     # 第三十四阶段：引言 / 持续镜头按目标声明的 intro 能力与作者选的原生呈现放行
     why = intro_problem(P, sids, out.get('ti'), nm)
+    if why:
+        return no(why)
+    # 图片字幕 ED：只按这一款能力回应的 image_ed 放行（含 ED 的星空也走目标绑定的单场景 / 整章入口，见 native_scene）
+    why = ed_problem(P, sids, out.get('ti'), nm)
     if why:
         return no(why)
     # 第二十六阶段：要生成的场景里有粒子：当前目标（这一组入口）要支持粒子，每个粒子都是给它选的，各路线（含汇合）没有粒子问题

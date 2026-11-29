@@ -23,6 +23,8 @@ ARCHIVES = {
 }
 BG_NAME = re.compile(r"^(?:bg|back|background)(?:[_\-0-9]|$)", re.I)
 CG_NAME = re.compile(r"^(?!(?:album|sys|window|chr|char|face|bg))(?:.+[_-])(?:e|ev|cg|h)[0-9]", re.I)
+# Numbered cast/staff overlays in the mixed archive, separate from staff_bg scenery.
+STAFF_IMAGE_NAME = re.compile(r"staff[0-9]+(?:_(?:[0-9]+|b))?", re.I | re.ASCII)
 MAX_PIXELS = 24_000_000
 MAX_DECODE_BYTES = 256 * 1024 * 1024
 MAX_PAYLOAD_BYTES = 256 * 1024 * 1024
@@ -72,6 +74,8 @@ class GuiGraphics:
             return "background_name" if BG_NAME.match(resource) else None
         if archive.startswith("graph_vis"):
             return "event_archive"
+        if archive == "graph.bin" and STAFF_IMAGE_NAME.fullmatch(resource):
+            return "staff_image_name"
         return "event_name_candidate" if CG_NAME.match(resource) else None
 
     def _table(self, path):

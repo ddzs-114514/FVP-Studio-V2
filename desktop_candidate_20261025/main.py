@@ -2912,7 +2912,7 @@ class MainWindow(QMainWindow):
                 self.picks.pop(k, None)
             else:
                 self.picks[k] = v
-        if e.get('project'):                 # 第十九阶段：章节 / 场景 / 工程设置的整份快照
+        if e.get('project') or 'part' in e:  # 第十九阶段：章节 / 场景 / 工程设置的整份快照（part＝只记几个顶层键的工程修改，同样按工程重画）
             view = e.get('view') or (None, None)
             self._after_structure(view[0] if undo else view[1], sel)     # 第三十阶段：回到记录里的节拍 / 动作（还在才选）
             self.flash(msg)
@@ -3023,7 +3023,7 @@ class MainWindow(QMainWindow):
             return self.save_as()
         return self.save_as(path, direct=True)
 
-    def save_as(self, path=None, direct=False):
+    def save_as(self, path=None, direct=False, *, writer=E.write_atomic):
         """另存为新文件。只有选了（或检查脚本明确给出）保存位置才写；失败或取消时未保存的修改保留。
         输入框里有被拒绝的草稿时先拦下：不会把草稿排除在外却显示「已保存」。
         direct＝Ctrl+S 写回这次编辑自己另存过的文件（_save_shortcut 已核对过文件状态），不再问覆盖。"""
@@ -3073,7 +3073,7 @@ class MainWindow(QMainWindow):
                 self.report('没有另存', ['当前用到的本地 PNG 没有放好，工程文件没有写入：'] + now[:8] + ['', '未保存的修改仍在。'], 'warn')
                 self.flash(f'没有另存：本地 PNG {M.trunc(now[0], 60)}', 'warn', 15000)
                 return False
-            ok, msg, state = E.save_as(self.session, path, protected=self.protected, allow_overwrite=allow)
+            ok, msg, state = E.save_as(self.session, path, protected=self.protected, allow_overwrite=allow, writer=writer)
             if not ok:
                 self.report('没有另存', [msg, '', '未保存的修改仍在。'], 'warn')
                 self.flash(f'{msg.splitlines()[0]}　未保存的修改仍在。', 'warn', 15000)
@@ -3204,6 +3204,7 @@ class MainWindow(QMainWindow):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=f'{APP_NAME}（台词、镜头与角色动作编辑 · 跨场景试演 · 另存为新文件）')
     ap.add_argument('--project', help='启动时打开的工程 JSON（不会被覆盖）')
+    ap.add_argument('--no-agent', action='store_true', help='本次窗口不接受本机 Agent 命令')
     ap.add_argument('--assets-port', type=int, default=None,
                     help='本机只读图像后端的端口（只连 127.0.0.1）。写了就用它；不写时先找本机启动器'
                          f'正在运行的那一个，找不到用 {DEFAULT_ASSETS_PORT}')
@@ -3217,6 +3218,12 @@ def main(argv=None):
     load_offscreen_fonts()
     apply_theme(app)
     w = MainWindow(assets_port=port, port_source=port_src)
+    if not args.no_agent:
+        from desktop_agent import DesktopAgent
+        try:
+            w.agent = DesktopAgent(w)
+        except OSError as exc:
+            w.flash(f'Agent 接口未启动：{exc}', 'warn', 15000)
     geo = app.primaryScreen().availableGeometry() if app.primaryScreen() else None
     if geo is not None and (geo.width() < 1600 or geo.height() < 1000):
         w.resize(min(1600, geo.width()), min(1000, geo.height()))

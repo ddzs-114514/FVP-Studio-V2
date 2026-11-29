@@ -143,7 +143,7 @@ def _discovery_cache_key(
     its concrete inputs again immediately before writing.
     """
 
-    records: list[tuple[str, int, int]] = []
+    records: list[tuple[str, int, int, int, int, int]] = []
     for folded_name, path in sorted(root_files.items()):
         if path.suffix.casefold() not in _DISCOVERY_INPUT_SUFFIXES:
             continue
@@ -153,7 +153,7 @@ def _discovery_cache_key(
             raise NativeTargetDiscoveryError(
                 f"无法读取 FVP 目标文件状态 {path.name}: {exc}"
             ) from exc
-        records.append((folded_name, int(stat.st_size), int(stat.st_mtime_ns)))
+        records.append((folded_name, stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
     return (str(root).casefold(), tuple(records))
 
 

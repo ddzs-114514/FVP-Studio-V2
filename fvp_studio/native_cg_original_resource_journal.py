@@ -65,7 +65,8 @@ class NativeCGOriginalResourceJournal(NativeCGOriginalGraphJournal):
                 raise ValueError('原生 CG 表情资源快照不属于当前目标。')
 
     def _prepare_recorders(self, base):
-        code, report = super()._prepare_recorders(base)
+        code, report = super()._prepare_recorders(base,
+            tint_flags={graph: row['known'] for graph, row in self.rgb_slots.items()})
         h = self.handoff
         integer = lambda v: _encode_push(v, h.source.encoding)
         stack = lambda v: b'\x10' + struct.pack('<b', v)
@@ -140,6 +141,7 @@ class NativeCGOriginalResourceJournal(NativeCGOriginalGraphJournal):
             target(unknown, len(code))
         code.extend(b'\x04')
         report.update(restore_entry=restore, original_graph_restore_entry=graph_restore,
+            original_tint_scoped_to_current_graph_load=True,
             original_resource_restore_entry=restore,
             bounded_current_resource_snapshot=True,
             scalar_and_group_restore_requires_paired_native_bridge=True,

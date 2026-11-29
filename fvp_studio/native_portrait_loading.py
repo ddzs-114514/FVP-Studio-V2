@@ -116,6 +116,13 @@ class NativePortraitLoading:
         self.geometries = []
         self._clones, self._active = {}, {}
         self._state_revision = 0
+        # Opt-in (scene export enables it): the carrier leaves the NEW buffer
+        # at the dispatcher's nil/default XY and the intact native apply fades
+        # it in over frames (MotionAlphaTest+ThreadNext) before authored
+        # geometry can be written. Hide that buffer across apply and reveal it
+        # only after geometry(); default bytes stay unchanged when False.
+        self.reveal_after_geometry = False
+        self.reveals = []
         self._syscalls = {}
         for index, desc in enumerate(source.header.syscalls):
             if desc.name in self._syscalls:
@@ -284,14 +291,37 @@ class NativePortraitLoading:
                 or prepared.start_address != self.base + len(self.code)
                 or self.assignments.get(prepared._load["actor_id"]) is not prepared._slot):
             raise NativePortraitAcceptanceError("立绘准备已过期或属于另一个加载器，请重新准备。")
+        self._require_revealed()
         # Build the complete new state before changing the compiler. Expression
         # is private plan state, not a new field in the legacy load report.
         code = prepared.default_code
+        hidden = False
+        if self.reveal_after_geometry:
+            # _active_primitive is evaluated at runtime from the slot's single
+            # verified binding global + one constant primitive/graph delta, so
+            # after the carrier switched that global it names the NEW buffer
+            # (nil/default XY, alpha 0) -- the same expression geometry() uses.
+            # Static evidence (Hoshimemo_HD apply 0x61E37): the apply closure
+            # only fades MotionAlpha and waits; it has no PrimSetDraw/PrimSetXY/
+            # PrimSetSprt, so it does not re-enable drawing. Another target's
+            # apply is not proven alike; another target may require further
+            # runtime verification. Inserted at the documented preparation
+            # point; later fragments use absolute
+            # targets and a syscall leaves the held registration-guard operand
+            # untouched.
+            code = (prepared.before_carrier_code + prepared.carrier_code
+                    + prepared.after_carrier_code + self._draw(prepared._slot, False)
+                    + prepared.apply_code + prepared.after_apply_code)
+            hidden = True
         payloads = prepared.payloads
         clone = deepcopy(prepared._clone)
         record = deepcopy(prepared._load)
+        if hidden:
+            record.update(hidden_across_native_apply=True, revealed_after_geometry=False)
         active = dict(slot=prepared._slot, expression=prepared._expression,
                       frames=prepared._frame_count)
+        if hidden:
+            active["hidden_until_geometry"] = True
         self.code.extend(code)
         self.payloads.update(payloads)
         self._clones[prepared._clone_key] = clone
@@ -310,6 +340,7 @@ class NativePortraitLoading:
         self._check(document)
         if actor_id not in self._active:
             raise NativePortraitAcceptanceError("换装角色尚未加载或已经退场。")
+        self._require_revealed([actor_id])
         prepared = self.prepare_load(document, actor_id, body_payload, face_payload, **parameters)
         return replace(prepared, _load=dict(prepared._load, replacing_existing_actor=True,
                                            actor_assignment_preserved=True))
@@ -335,13 +366,43 @@ class NativePortraitLoading:
             raise NativePortraitAcceptanceError("设置位置的角色尚未加载。")
         prim = self._active_primitive(state["slot"])
         section, fields = geometry_code(self._syscall, prim, fields)
+        reveal = bool(state.get("hidden_until_geometry"))
+        if reveal:
+            # Emission order only: OP/XY/Z/RS/Alpha precede this explicit
+            # PrimSetDraw(True). On-screen first frame is not runtime-verified.
+            section += self._draw(state["slot"], True)
         self.code.extend(section)
         state["geometry"] = dict(fields, pivot=list(fields["pivot"]))
         self.geometries.append(dict(actor_id=actor_id, selector=state["slot"].selector,
             current_native_buffer_used=True, raw_syscall_units=True,
             native_geometry=dict(fields, pivot=list(fields["pivot"])), image_resampled=False,
             face_alignment_used=False))
+        if reveal:
+            state.pop("hidden_until_geometry")
+            for record in reversed(self.loads):
+                if record["actor_id"] == actor_id:
+                    record["revealed_after_geometry"] = True
+                    break
+            self.reveals.append(dict(actor_id=actor_id, selector=state["slot"].selector,
+                hidden_across_native_apply=True, revealed_after=["PrimSetOP", "PrimSetXY",
+                "PrimSetZ", "PrimSetRS" if "scale_x" not in fields else "PrimSetRS2", "PrimSetAlpha"],
+                authored_geometry_written_before_explicit_reveal=True, runtime_verified=False))
         self._state_revision += 1
+
+    def _draw(self, slot, visible):
+        # Hoshimemo_HD.exe PrimSetDraw (0x4379d0) only accepts an int-typed
+        # value (stack type 2) equal to 0/1; push_true is type 1 (0x444960)
+        # and is silently ignored, leaving the primitive hidden. Original
+        # scripts always pass push_i8 0/1.
+        return self._syscall("PrimSetDraw", [self._active_primitive(slot),
+                                             _encode_push(1 if visible else 0, "shift_jis")])
+
+    def _require_revealed(self, actor_ids=None):
+        pending = [a for a, s in self._active.items()
+                   if s.get("hidden_until_geometry") and (actor_ids is None or a in actor_ids)]
+        if pending:
+            raise NativePortraitAcceptanceError(
+                "新立绘尚在原生 apply 隐藏期，须先写入几何并显示：" + ", ".join(pending))
 
     def prepare_swap_geometry(self, document, actor_id, *, old_primitive, new_primitive,
                               old_fields, new_fields):
@@ -413,6 +474,7 @@ class NativePortraitLoading:
         before any later authored action. This does not replace/split apply.
         """
         self._check(document)
+        self._require_revealed()
         plan = self.prepare_blended_swap(document, actor_id, body_payload, face_payload, **parameters)
         if (plan._owner is not self or plan._stamp != self._stage_stamp()
                 or plan.start_address != self.base+len(self.code)
@@ -441,6 +503,7 @@ class NativePortraitLoading:
         """Publish all prepared resources/models only after one batch compiles."""
         from .native_portrait_blended_batch import prepare_blended_batch
         self._check(document)
+        self._require_revealed()
         plan = prepare_blended_batch(self,document,rows,storage=storage,extra_motion=extra_motion)
         if (plan._owner is not self or plan._stamp!=self._stage_stamp()
                 or plan.start_address!=self.base+len(self.code)):
@@ -476,6 +539,7 @@ class NativePortraitLoading:
         state = self._active.get(actor_id)
         if state is None:
             raise NativePortraitAcceptanceError("表情切换角色尚未加载。")
+        self._require_revealed([actor_id])
         if type(frame) is not int or not 0 <= frame < state["frames"]:
             raise NativePortraitAcceptanceError("表情帧越界。")
         if type(duration_ms) is not int or not 0 <= duration_ms <= 6000:
@@ -505,6 +569,7 @@ class NativePortraitLoading:
                 or any(not isinstance(actor, str) or actor not in self._active for actor in actor_ids)
                 or len(set(actor_ids)) != len(actor_ids)):
             raise NativePortraitAcceptanceError("退场角色须已加载、身份不重复，不能包含其他角色。")
+        self._require_revealed(actor_ids)
         selected = {actor: self.assignments[actor] for actor in actor_ids}
         compiled = self.catalog.compile_bound_lifecycle(document, selected)
         # A rejected partial native batch changes neither code nor live state.
@@ -518,6 +583,7 @@ class NativePortraitLoading:
 
     def cleanup(self, document):
         self._check(document)
+        self._require_revealed()
         compiled = self.catalog.compile_bound_lifecycle(document, self.assignments)
         self.code.extend(compiled["clear"])
         self._active.clear()
@@ -535,6 +601,9 @@ class NativePortraitLoading:
             active_actor_ids=list(self._active),
             expression_bindings=deepcopy(self.expression_bindings),
             clones=[deepcopy(x["report"]) for x in self._clones.values()],
+            reveal_after_geometry=self.reveal_after_geometry, reveals=deepcopy(self.reveals),
+            pending_reveal_actor_ids=[a for a, s in self._active.items()
+                                      if s.get("hidden_until_geometry")],
             source_resources_preserved=True, game_name_switch_used=False,
             native_loading_bytecode_generated=bool(self.loads),
             scene_export_connected=False, entry_cleanup_reviewed=False,

@@ -44,7 +44,7 @@ class NativeSceneCG:
     branch_kinds = BRANCH_KINDS
 
     def __init__(self, target, output, imports=None, *, source_targets=None,use_snapshot_storage=False,
-                 use_original_graph_journal=False, use_native_resource_snapshot=False):
+                 use_original_graph_journal=False, use_native_resource_snapshot=False, image_ed_slot=None):
         self.target, self.context, self.output = target, target.context, output
         if (type(use_snapshot_storage) is not bool or type(use_original_graph_journal) is not bool
                 or type(use_native_resource_snapshot) is not bool
@@ -72,6 +72,12 @@ class NativeSceneCG:
         journal_graphs = graphs | {row['graph'] for row in self.layers.layers.values()}
         restore_primitives = (primitives | set(self.group_ancestry.ancestors)
             | {row['primitive'] for row in self.layers.layers.values()})-{0}
+        self.image_ed_slot = image_ed_slot
+        if image_ed_slot is not None:
+            if native_groups is None or image_ed_slot in journal_graphs or image_ed_slot in restore_primitives:
+                raise ValueError('ED 图层与当前目标的 CG 舞台共用了编号。')
+            native_groups.validate_pair(image_ed_slot, 0)
+            journal_graphs.add(image_ed_slot)
         # Portrait entry cleanup can touch every catalogued carrier, including
         # ones not assigned to an authored actor. Bind the bounded snapshot
         # after that catalogue exists, before assembling the scene image.
@@ -128,9 +134,18 @@ class NativeSceneCG:
             if self.original_graph_journal is not None:
                 raise ValueError("CG 原剧情资源快照已经绑定，不能重复分配。")
             graphs, parts = set(self._resource_snapshot_graphs), set()
-            if portraits is not None:
-                for slot in portraits.loader.catalog.slots:
+            catalog = portraits.loader.catalog if portraits is not None else None
+            if catalog is None and self.target.discovery['profile_seed']['native_symbols'].get('portrait_dispatcher'):
+                # A cutaway can begin over original cast even when the author
+                # placed no actors in the inserted scene.
+                from .native_portrait_slots import NativePortraitSlots
+                catalog = NativePortraitSlots(self.context.document, self.context.analysis_document,
+                    self.target.discovery, with_handle_flow=True, runtime_context=self.context)
+            if catalog is not None:
+                for slot in catalog.slots:
                     handles = slot.evidence['dispatcher_handles']
+                    if self.image_ed_slot in handles['primitive_ids'] or self.image_ed_slot in handles['graph_ids']:
+                        raise ValueError('ED 图层与当前目标的角色素材共用了编号。')
                     graphs.update(handles['graph_ids'])
                     parts.update(handles['parts_ids'])
             self.original_graph_journal = NativeCGOriginalResourceJournal(

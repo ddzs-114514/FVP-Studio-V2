@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from contextvars import ContextVar
 from datetime import datetime, timezone
 import ctypes
+import hashlib
 import os
 import json
 from pathlib import Path
@@ -11,6 +14,7 @@ import shutil
 import stat
 import subprocess
 import secrets
+from threading import RLock
 
 from .performance_compile import SOURCE_SHA, EXE_SHA, PROFILE, EMITTER, sha, validate_program
 from .performance_workflow import digest
@@ -41,15 +45,281 @@ def _safe(path, *, file=False, independent=True, allow_missing=False):
     return raw.resolve(strict=True)
 
 
-def _fingerprint(path, *, independent):
-    path = _safe(path, file=True, independent=independent)
+MIN_PIN_BYTES = 1024 * 1024
+_GENERIC_READ = 0x80000000
+_FILE_SHARE_READ = 0x00000001
+_OPEN_EXISTING = 3
+_FILE_ATTRIBUTE_NORMAL = 0x00000080
+_INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+_ACTIVE_VERIFICATION: ContextVar[InstallVerificationContext | None] = ContextVar(
+    "fvp_install_verification", default=None
+)
+
+if os.name == "nt":
+    import msvcrt
+
+    _KERNEL32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _CREATE_FILE_W = _KERNEL32.CreateFileW
+    _CREATE_FILE_W.argtypes = [
+        ctypes.c_wchar_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+    ]
+    _CREATE_FILE_W.restype = ctypes.c_void_p
+    _CLOSE_HANDLE = _KERNEL32.CloseHandle
+    _CLOSE_HANDLE.argtypes = [ctypes.c_void_p]
+    _CLOSE_HANDLE.restype = ctypes.c_int
+else:
+    msvcrt = None
+    _CREATE_FILE_W = None
+    _CLOSE_HANDLE = None
+
+
+def _stat_tuple(info):
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _reliable_file_id(info) -> bool:
+    return bool(getattr(info, "st_dev", 0) and getattr(info, "st_ino", 0))
+
+
+class _PinnedHandle:
+    __slots__ = ("fd", "stat_id", "meta", "size", "sha256", "closed")
+
+    def __init__(self, fd: int, stat_id: tuple[int, int], meta: tuple[int, int, int]):
+        self.fd = fd
+        self.stat_id = stat_id
+        self.meta = meta
+        self.size = meta[0]
+        self.sha256: str | None = None
+        self.closed = False
+
+    def close(self) -> None:
+        if not self.closed:
+            self.closed = True
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
+
+
+def _open_readonly_handle(path: Path) -> _PinnedHandle | None:
+    """Pin an existing regular single-link file with GENERIC_READ + FILE_SHARE_READ only."""
+    if _CREATE_FILE_W is None or msvcrt is None:
+        return None
+    try:
+        handle = _CREATE_FILE_W(
+            str(path),
+            _GENERIC_READ,
+            _FILE_SHARE_READ,
+            None,
+            _OPEN_EXISTING,
+            _FILE_ATTRIBUTE_NORMAL,
+            None,
+        )
+    except OSError:
+        return None
+    if handle is None or handle == _INVALID_HANDLE_VALUE:
+        return None
+    try:
+        fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    except (OSError, ValueError):
+        _CLOSE_HANDLE(handle)
+        return None
+    try:
+        hstat = os.stat(fd)
+    except OSError:
+        os.close(fd)
+        return None
+    if not stat.S_ISREG(hstat.st_mode) or hstat.st_nlink != 1:
+        os.close(fd)
+        raise ValueError(f"不是独立普通文件: {path}")
+    if not _reliable_file_id(hstat):
+        os.close(fd)
+        return None
+    return _PinnedHandle(
+        fd,
+        (hstat.st_dev, hstat.st_ino),
+        (hstat.st_size, hstat.st_mtime_ns, hstat.st_ctime_ns),
+    )
+
+
+def _fingerprint_unpinned(path: Path) -> dict:
     before = path.stat()
-    identity = (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns)
+    identity = _stat_tuple(before)
     digest = _sha256_file(path)
     after = path.stat()
-    if identity != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+    if identity != _stat_tuple(after):
         raise ValueError(f"读取时文件发生变化: {path}")
     return {"sha256": digest, "size": before.st_size}
+
+
+class InstallVerificationContext:
+    """Install-local read-only Windows handle pinning for large unchanged target files."""
+
+    def __init__(self, root: str | Path, *, min_pin_bytes: int = MIN_PIN_BYTES):
+        self.root = _safe(Path(root))
+        self.min_pin_bytes = max(1, int(min_pin_bytes))
+        self._stack = ExitStack()
+        self._lock = RLock()
+        self._pins: dict[str, _PinnedHandle] = {}
+        self._closed = False
+        self._token = None
+
+    def _rel_key(self, path: str | Path) -> str | None:
+        candidate = Path(path)
+        if candidate.is_absolute():
+            try:
+                rel = candidate.resolve(strict=False).relative_to(self.root)
+            except ValueError:
+                return None
+        else:
+            rel = candidate
+        parts = rel.parts
+        if not parts or "." in parts or ".." in parts:
+            return None
+        return os.path.normcase(str(Path(*parts)))
+
+    def __enter__(self) -> InstallVerificationContext:
+        self._stack.__enter__()
+        self._token = _ACTIVE_VERIFICATION.set(self)
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        try:
+            self.close()
+        finally:
+            if self._token is not None:
+                _ACTIVE_VERIFICATION.reset(self._token)
+                self._token = None
+        return False
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            pins = list(self._pins.values())
+            self._pins.clear()
+        for pin in pins:
+            pin.close()
+        self._stack.close()
+
+    def _drop_pin(self, key: str, pin: _PinnedHandle) -> None:
+        with self._lock:
+            if self._pins.get(key) is pin:
+                self._pins.pop(key, None)
+        pin.close()
+
+    def _reuse_pinned(self, safe_path: Path, key: str) -> dict | None:
+        with self._lock:
+            if self._closed:
+                return None
+            pin = self._pins.get(key)
+        if pin is None or pin.closed or pin.sha256 is None:
+            return None
+        try:
+            cur = safe_path.stat()
+            hstat = os.stat(pin.fd)
+        except OSError:
+            self._drop_pin(key, pin)
+            return None
+        if not stat.S_ISREG(hstat.st_mode) or hstat.st_nlink != 1 or cur.st_nlink != 1:
+            self._drop_pin(key, pin)
+            raise ValueError(f"不是独立普通文件: {safe_path}")
+        if (
+            not _reliable_file_id(cur)
+            or not _reliable_file_id(hstat)
+            or (cur.st_dev, cur.st_ino) != (hstat.st_dev, hstat.st_ino)
+            or (hstat.st_dev, hstat.st_ino) != pin.stat_id
+            or (cur.st_size, cur.st_mtime_ns, cur.st_ctime_ns) != pin.meta
+            or (hstat.st_size, hstat.st_mtime_ns, hstat.st_ctime_ns) != pin.meta
+        ):
+            self._drop_pin(key, pin)
+            return None
+        return {"sha256": pin.sha256, "size": pin.size}
+
+    def _pin_around_hash(self, safe_path: Path, key: str, before) -> dict | None:
+        pin = _open_readonly_handle(safe_path)
+        if pin is None:
+            return None
+        with self._lock:
+            if self._closed:
+                pin.close()
+                return None
+            self._stack.callback(pin.close)
+        if pin.stat_id != (before.st_dev, before.st_ino) or pin.meta != (
+            before.st_size,
+            before.st_mtime_ns,
+            before.st_ctime_ns,
+        ):
+            pin.close()
+            raise ValueError(f"读取时文件发生变化: {safe_path}")
+        try:
+            digest = hashlib.sha256()
+            with os.fdopen(os.dup(pin.fd), "rb") as stream:
+                while block := stream.read(1024 * 1024):
+                    digest.update(block)
+            after = safe_path.stat()
+            hstat = os.stat(pin.fd)
+        except Exception:
+            pin.close()
+            raise
+        if not stat.S_ISREG(hstat.st_mode) or hstat.st_nlink != 1 or after.st_nlink != 1:
+            pin.close()
+            raise ValueError(f"不是独立普通文件: {safe_path}")
+        if (
+            not _reliable_file_id(after)
+            or not _reliable_file_id(hstat)
+            or _stat_tuple(after) != _stat_tuple(before)
+            or _stat_tuple(hstat) != _stat_tuple(before)
+        ):
+            pin.close()
+            raise ValueError(f"读取时文件发生变化: {safe_path}")
+        pin.sha256 = digest.hexdigest()
+        with self._lock:
+            if self._closed:
+                pin.close()
+            else:
+                old = self._pins.get(key)
+                self._pins[key] = pin
+                if old is not None and old is not pin:
+                    old.close()
+        return {"sha256": pin.sha256, "size": before.st_size}
+
+    def file_identity(self, path: Path, identity_fn) -> dict:
+        """Use a digest only while its verified file remains continuously pinned."""
+        safe = _safe(path, file=True)
+        key = self._rel_key(safe)
+        if key is None:
+            return identity_fn(safe)
+        reused = self._reuse_pinned(safe, key)
+        if reused is not None:
+            return reused
+        before = safe.stat()
+        if before.st_size >= self.min_pin_bytes and _reliable_file_id(before):
+            pinned = self._pin_around_hash(safe, key, before)
+            if pinned is not None:
+                return pinned
+        return identity_fn(safe)
+
+    def release(self, path: Path) -> None:
+        """Drop the read handle immediately before this install renames the file."""
+        key = self._rel_key(path)
+        with self._lock:
+            pin = self._pins.pop(key, None)
+        if pin is not None:
+            pin.close()
+
+
+def _fingerprint(path, *, independent, verification: InstallVerificationContext | None = None):
+    active = verification if verification is not None else _ACTIVE_VERIFICATION.get()
+    if active is not None and independent:
+        return active.file_identity(path, _fingerprint_unpinned)
+    path = _safe(path, file=True, independent=independent)
+    return _fingerprint_unpinned(path)
 
 TEST_PARENT = Path(os.environ.get("FVP_STUDIO_TEST_ROOT", "").strip()
                    or Path.home() / "FVPStudio" / "test-copies").expanduser().absolute()
@@ -134,11 +404,13 @@ def load_candidate(folder):
     return output, program
 
 
-def inventory(root, independent):
+def inventory(root, independent, *, verification: InstallVerificationContext | None = None):
+    active = verification if verification is not None else _ACTIVE_VERIFICATION.get()
     paths = sorted(p for p in root.rglob("*") if p.is_file())
     def entry(p):
-        _safe(p)
-        return str(p.relative_to(root)), _fingerprint(p, independent=independent)
+        return str(p.relative_to(root)), _fingerprint(
+            p, independent=independent, verification=active
+        )
     with ThreadPoolExecutor(max_workers=3) as pool:
         return dict(pool.map(entry, paths))
 

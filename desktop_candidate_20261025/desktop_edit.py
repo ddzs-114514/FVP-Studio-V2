@@ -180,6 +180,7 @@ def doc_errors(data):
 class EditSession:
     def __init__(self, P):
         self.P = P
+        self.revision = 0
         self.undo_stack, self.redo_stack = [], []
         self._ids = self._collect_ids()
         self._uidn = self._bump()
@@ -247,8 +248,13 @@ class EditSession:
 
     # ---- 第十九阶段：写入后按载入检查再查一次（不放宽检查；有新的错误＝不写入，原因放在 self.refused）
     def _new_error(self, base):
-        seen = {m for _p, m in base}
-        return next((m for _p, m in doc_errors(self.P.data) if m not in seen), '')
+        """写入后新出现的载入检查错误（第一条说明，没有＝''）。base＝改前的错误列表，或算出它的函数
+        （改后没有任何错误时结果一定是 ''，不必再查改前）。"""
+        now = doc_errors(self.P.data)
+        if not now:
+            return ''
+        seen = {m for _p, m in (base() if callable(base) else base)}
+        return next((m for _p, m in now if m not in seen), '')
 
     def commit_checked(self, label, sid, fn, sel_before, sel_after, guard=None):
         """同 _commit（场景快照，一条撤销记录），另外在写入后的整份工程上跑载入检查：出现新的错误就整次还原。
@@ -274,24 +280,28 @@ class EditSession:
     def commit_project(self, label, fn, sel_before=(None, None), sel_after=(None, None), view=(None, None)):
         """章节 / 场景 / 工程设置：整份 project 的快照（一条撤销记录）。fn(data) 直接改 P.data，返回 False＝不改。
         写入后跑载入检查，有新的错误＝整份还原（原因放在 self.refused）；没有变化 / 失败时历史、ID 编号、未保存状态都不变。
-        view＝(撤销后显示的场景, 重做后显示的场景)。不写任何文件。"""
+        view＝(撤销后显示的场景, 重做后显示的场景)。不写任何文件。
+        fn.keys＝fn 只改这些顶层键（场景与其他部分都不碰）：走 _commit_part（检查相同，历史只记这些键）。"""
+        keys = getattr(fn, 'keys', None)
+        if keys:
+            return self._commit_part(label, tuple(keys), fn, sel_before, sel_after, view)
         P = self.P
         self.refused = ''
         before = copy.deepcopy(P.data)
-        base = doc_errors(P.data)
         uid = (self._uidn, set(self._ids))
         ok = fn(P.data) is not False
         if ok:
             P.reindex()
-            bad = self._new_error(base)
+            bad = self._new_error(lambda: doc_errors(before))     # 改前的错误：只在改后有错误时才查（before 与改前内容相同）
             if bad:
                 self.refused, ok = bad, False
         if ok and M.js_stringify(before) == M.js_stringify(P.data):
             ok = False
         if not ok:
-            self._restore_project(before)
+            self._restore_project(before, own=True)
             self._uidn, self._ids = uid
             return False
+        self.revision += 1
         self.undo_stack.append({'label': label, 'scene': None, 'project': True, 'before': before, 'after': copy.deepcopy(P.data),
                                 'sel_before': sel_before, 'sel_after': sel_after, 'view': view})
         if len(self.undo_stack) > HIST_MAX:
@@ -300,12 +310,71 @@ class EditSession:
         self._touch_all()
         return True
 
-    def _restore_project(self, snap):
+    def _restore_project(self, snap, own=False):
+        """own＝snap 不再被别处引用（写入失败时的改前副本），直接放回，不再复制。"""
         P = self.P
         P.data.clear()
-        P.data.update(copy.deepcopy(snap))
+        P.data.update(snap if own else copy.deepcopy(snap))
         P.reindex()
         self._touch_all()
+
+    # ---- 只改几个顶层键的工程修改（工程设置：标题 / CG 测试场景；章节属性：chapters）
+    def _part(self, keys):
+        """局部快照：顶层键的顺序＋这些键的深拷贝（没有的键不记）。不是整份工程，不能当 project 数据用。"""
+        d = self.P.data
+        return {'order': list(d), 'data': {k: copy.deepcopy(d[k]) for k in keys if k in d}}
+
+    def _part_same(self, keys, snap):
+        d = self.P.data
+        return (M.js_keys(dict.fromkeys(snap['order'])) == M.js_keys(d)
+                and M.js_stringify(snap['data']) == M.js_stringify({k: d[k] for k in keys if k in d}))
+
+    def _part_data(self, keys, snap, own=False):
+        """把这些键换回 snap 里的值、顶层顺序按 snap 的工程数据（其他键仍是当前的对象）。"""
+        d, s = self.P.data, snap['data']
+        return {k: (s[k] if own else copy.deepcopy(s[k])) if k in keys else d[k] for k in snap['order'] if k in s or k in d}
+
+    def _restore_part(self, keys, snap, own=False):
+        P = self.P
+        items = self._part_data(keys, snap, own)
+        P.data.clear()
+        P.data.update(items)
+        P.reindex()
+
+    def _touch_project(self):
+        """场景没有动过：场景的未保存标记不变，只重新判断场景以外的部分。"""
+        if self._proj_key() != self._pbase:
+            self.dirty_scenes.add(PROJECT_KEY)
+        else:
+            self.dirty_scenes.discard(PROJECT_KEY)
+
+    def _commit_part(self, label, keys, fn, sel_before, sel_after, view):
+        """同 commit_project（写入后整份工程跑载入检查，有新错误＝还原；没有变化 / 失败＝历史、ID 编号、未保存状态都不变），
+        但 fn 只改 keys 这些顶层键：撤销记录只存这些键与顶层顺序（'part'，没有 'project'：不是整份快照），场景标记不重算。"""
+        P = self.P
+        self.refused = ''
+        before = self._part(keys)
+        uid = (self._uidn, set(self._ids))
+        ok = fn(P.data) is not False
+        if ok:
+            P.reindex()
+            bad = self._new_error(lambda: doc_errors(self._part_data(keys, before)))
+            if bad:
+                self.refused, ok = bad, False
+        if ok and self._part_same(keys, before):
+            ok = False
+        if not ok:
+            self._restore_part(keys, before, own=True)
+            self._uidn, self._ids = uid
+            return False
+        self.revision += 1
+        self.undo_stack.append({'label': label, 'scene': None, 'part': keys, 'before': before, 'after': self._part(keys),
+                                'sel_before': sel_before, 'sel_after': sel_after, 'view': view})
+        if len(self.undo_stack) > HIST_MAX:
+            self.undo_stack.pop(0)
+        self.redo_stack.clear()
+        self._touch_project()
+        return True
 
     @property
     def dirty(self):
@@ -330,6 +399,7 @@ class EditSession:
             return False
         if M.js_stringify(before) == M.js_stringify(sc):
             return False
+        self.revision += 1
         self.undo_stack.append({'label': label, 'scene': sid, 'before': before, 'after': copy.deepcopy(sc),
                                 'sel_before': sel_before, 'sel_after': sel_after})
         if len(self.undo_stack) > HIST_MAX:
@@ -344,9 +414,13 @@ class EditSession:
         e = self.undo_stack.pop()
         if e.get('project'):
             self._restore_project(e['before'])
+        elif 'part' in e:
+            self._restore_part(e['part'], e['before'])
+            self._touch_project()
         else:
             self._restore(e['scene'], e['before'])
             self._touch(e['scene'])
+        self.revision += 1
         self.redo_stack.append(e)
         return e
 
@@ -356,9 +430,13 @@ class EditSession:
         e = self.redo_stack.pop()
         if e.get('project'):
             self._restore_project(e['after'])
+        elif 'part' in e:
+            self._restore_part(e['part'], e['after'])
+            self._touch_project()
         else:
             self._restore(e['scene'], e['after'])
             self._touch(e['scene'])
+        self.revision += 1
         self.undo_stack.append(e)
         return e
 
@@ -448,6 +526,29 @@ class EditSession:
         b['dur'] = fields['dur']
         b['actions'] = []
         return self._insert(f'插入转场节拍（{M.TRANS_LABEL.get(fields["method"], "转场")}）', sid, spot, b, sel_before)
+
+    def replace_scene(self, sid, candidate, selection, guard):
+        """Validate a full scene submitted by an external editor before touching live state."""
+        if not isinstance(candidate, dict) or candidate.get('id') != sid:
+            raise ValueError('场景 ID 不匹配')
+        doc = {'schema': M.PROJECT_SCHEMA, 'project': copy.deepcopy(self.P.data)}
+        doc['project']['scenes'][sid] = copy.deepcopy(candidate)
+        errors = []
+        M.check_project_doc(doc, lambda p, m: errors.append(f'{p}：{m}'), lambda p, m: None)
+        if errors:
+            raise ValueError(errors[0])
+        checked = doc['project']['scenes'][sid]
+        reason = guard(self.P.scenes[sid], checked)
+        if reason:
+            raise ValueError(reason)
+
+        def replace(sc):
+            sc.clear()
+            sc.update(checked)
+        changed = self._commit('Agent 编辑场景', sid, replace, selection, (None, None))
+        if changed:
+            self._ids.update(self._collect_ids())
+        return changed
 
     def edit_line(self, sid, beat_id, *, speaker=None, text=None, sel=None):
         """改说话人 / 正文。返回 (是否有变化, 问题文字)；没有变化不记入历史。"""

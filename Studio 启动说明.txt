@@ -26,6 +26,5 @@ FVP Studio 简单启动
 试演发声（包括 WAV）需要后端能找到 ffmpeg；单段 WAV 试听沿用直读方式。缺少 ffmpeg 时仍可编辑和看静态预览。
 桌面具体操作与快捷键见「使用说明.txt」（F1）。首次保存另存，之后 Ctrl+S 更新本次另存文件；原工程文件继续受保护。
 
-发布版补充：先按根 README 显式安装桌面 .venv 及 requirements-desktop.txt。
-原生识别/导出需要本机私有精确绑定；启动器登记不能代替绑定。
-私人配置、user_data、原作、工程和生成副本均不得提交。
+发布版需按根README显式安装桌面.venv及私人精确绑定。
+本机跨会话Agent入口与状态/保存边界见根FVP_STUDIO_AGENT.md；当前窗口可用--no-agent关闭接口。

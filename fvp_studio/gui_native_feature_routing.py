@@ -13,7 +13,7 @@ def needs_native_gestures_or_cg_transition(scene, project=None):
         beat = pending.pop()
         if not isinstance(beat, dict):
             continue  # Full input validation belongs to the selected exporter.
-        if beat.get('kind') == 'intro':
+        if beat.get('kind') in ('intro', 'ed'):
             return True
         if beat.get('kind') == 'transition' and (beat.get('method') == 'mask' or 'mask' in beat):
             return True

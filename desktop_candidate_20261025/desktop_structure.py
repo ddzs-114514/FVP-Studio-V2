@@ -3,7 +3,7 @@
 路线标记、工程设置）。
 
 ・每个操作是 fn(data)：交给 desktop_edit.EditSession.commit_project（整份 project 快照，一条撤销记录；写入后跑载入检查，
-  有新的错误就整次还原）。不写任何文件；保存仍是另存为。
+  有新的错误就整次还原）。不写任何文件；保存仍是另存为。fn.keys＝它只改的顶层键（撤销记录只存这些键，检查不变）。
 ・被引用的东西不自动改写、不顺手删：删除场景 / 章节前先找出口与测试入口的引用，有就停下写明是谁引用的；
   删除路线标记、角色实例时被引用＝载入检查拦下（写明原因）。新 ID 不与已有的冲突。
 ・素材只从本工程已登记的里选；这里不导入、不扫描、不下载、不登记新素材，也不删除文件。
@@ -175,6 +175,7 @@ def chapter_props_fn(chid, title, note, test):
                 ch.pop('note', None)
         if test != bool(ch.get('test')):
             ch['test'] = test
+    fn.keys = ('chapters',)            # 只改这个顶层键：commit_project 只记它（同样整份检查）
     return fn
 
 
@@ -243,6 +244,7 @@ def project_set_fn(title, cg_test):
         d['title'] = title
         if cg_test != d.get('cgTestSceneId'):
             d['cgTestSceneId'] = cg_test
+    fn.keys = ('title', 'cgTestSceneId')   # 只改这两个顶层键：commit_project 只记它们（同样整份检查）
     return fn
 
 

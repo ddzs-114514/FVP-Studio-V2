@@ -55,10 +55,14 @@ class _State:
 def _join(left, right):
     if len(left.stack) != len(right.stack) or len(left.slots) != len(right.slots):
         raise ValueError("CG 分支／循环接回时的栈高度不同，不能安全保存原剧情参数。")
-    merge = lambda a,b: a if a == b else _UNKNOWN
-    return _State(tuple(merge(a,b) for a,b in zip(left.stack,right.stack)),
-                  tuple(merge(a,b) for a,b in zip(left.slots,right.slots)),
-                  merge(left.returned,right.returned))
+    stack = left.stack if left.stack == right.stack else tuple(
+        a if a == b else _UNKNOWN for a,b in zip(left.stack,right.stack))
+    slots = left.slots if left.slots == right.slots else tuple(
+        a if a == b else _UNKNOWN for a,b in zip(left.slots,right.slots))
+    returned = left.returned if left.returned == right.returned else _UNKNOWN
+    if stack is left.stack and slots is left.slots and returned is left.returned:
+        return left
+    return _State(stack,slots,returned)
 
 
 def _public(fact):
@@ -181,9 +185,12 @@ def bind_cg_stack_usage(instructions,syscalls,roots,capacity,*,syscall_arities=N
         deferred = False
         while pending:
             pc,state = pending.pop()
-            if pc in states:
-                joined = _join(states[pc],state)
-                if joined == states[pc]:
+            previous = states.get(pc)
+            if previous is not None:
+                if state == previous:
+                    continue
+                joined = _join(previous,state)
+                if joined == previous:
                     continue
                 state = joined
             states[pc] = state
