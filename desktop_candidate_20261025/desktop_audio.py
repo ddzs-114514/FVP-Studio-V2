@@ -26,6 +26,14 @@ import desktop_model as M
 MAX_SE, LATE_MS, VOICE_START_MS, PREFETCH_MAX = 8, 1500, 10000, 6
 
 
+def _stop_matches(action, asset):
+    resource = action.get('stopResource')
+    archive = action.get('stopArchive', 'se.bin')
+    if not resource:
+        return 'stopArchive' not in action or asset.get('archive') == archive
+    return asset.get('resource') == resource and asset.get('archive') == archive
+
+
 def _vol(v, default=100):
     return M.clamp((v if M.is_num(v) else default) / 100.0, 0.0, 1.0)
 
@@ -228,7 +236,7 @@ class PlaybackAudio(QObject):
                         bgm = None
                 elif a['type'] == 'se':
                     if q.get('op') == 'stop':
-                        loops = []
+                        loops = [x for x in loops if not _stop_matches(a, x['d'] or {})]
                     elif q.get('op') == 'play' and q.get('loop'):
                         loops.append({'d': d, 'id': q.get('asset'), 'gain': _vol(q.get('volume')), 't0': B.start})
         if bgm:
@@ -287,9 +295,15 @@ class PlaybackAudio(QObject):
         if a['type'] != 'se':
             return
         if q.get('op') == 'stop':
+            keep = []
             for cid in self.se:
-                self._fade(cid, dur)
-            self.se = []
+                asset = self.info.get(cid, {}).get('d') or {}
+                if not _stop_matches(a, asset):
+                    keep.append(cid)
+                else:
+                    key = f"{asset.get('archive')}/{asset.get('resource')}"
+                    self._fade(cid, a.get('resourceFadeMs', {}).get(key, dur))
+            self.se = keep
         elif q.get('op') == 'play':
             cid = self._start('se', d, q.get('asset'), _vol(q.get('volume')), bool(q.get('loop')), dur, 0)
             if cid is not None:

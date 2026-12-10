@@ -13,6 +13,7 @@ may be written belongs to :mod:`hoshimemo_portrait_transaction`.
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import dataclass
 import ctypes
 import functools
@@ -20,11 +21,15 @@ import hashlib
 import os
 from pathlib import Path
 import struct
+from threading import Lock
 from typing import BinaryIO, Iterable, Mapping
 import zlib
 
 
 JAPANESE_LCID = 0x0411
+_ENTRY_TABLE_CACHE: OrderedDict[tuple[object, ...], tuple[tuple[int, int, str], ...]] = OrderedDict()
+_ENTRY_TABLE_CACHE_LOCK = Lock()
+_ENTRY_TABLE_CACHE_LIMIT = 32
 
 
 class BinArchiveError(ValueError):
@@ -110,7 +115,7 @@ class BinArchive:
         return tuple(item.name for item in self.entries)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _BinEntryIndex:
     """Validated BIN directory row without copying its payload."""
 
@@ -256,18 +261,92 @@ def _parse_directory_index(metadata: bytes, total_size: int) -> _BinArchiveIndex
     metadata_end = table_end + names_size
     if metadata_end != len(metadata) or metadata_end > total_size:
         raise BinArchiveError("BIN 表或名称区越界")
-    table = metadata[8:table_end]
+    table = memoryview(metadata)[8:table_end]
     names_blob = metadata[table_end:metadata_end]
-    entries: list[_BinEntryIndex] = []
-    seen_names: set[bytes] = set()
-    ranges: list[tuple[int, int, int, str]] = []
-    for index in range(count):
-        name_offset, file_offset, file_size = struct.unpack_from(
-            "<III", table, index * 12
-        )
+
+    # Fast path for standard packed NUL-terminated CP932 name blobs (0x00 never
+    # appears as a CP932 trail byte). Supports both sequential and permuted
+    # name_offset tables (original FVP archives sort entries after writing the
+    # name blob). Falls back to general parser on any anomaly so all validation
+    # errors and diagnostics remain identical.
+    if count > 0 and names_size > 0 and names_blob[-1] == 0:
+        raw_names = names_blob[:-1].split(b"\0")
+        if len(raw_names) == count and all(raw_names) and len(set(raw_names)) == count:
+            try:
+                decoded_names = names_blob[:-1].decode("cp932").split("\0")
+            except UnicodeDecodeError:
+                decoded_names = None
+            if decoded_names is not None and len(decoded_names) == count:
+                off_to_pair: dict[int, tuple[bytes, str]] = {}
+                pos = 0
+                for rb, dec in zip(raw_names, decoded_names):
+                    off_to_pair[pos] = (rb, dec)
+                    pos += len(rb) + 1
+                entries: list[_BinEntryIndex] = []
+                seen_offs: set[int] = set()
+                append_entry = entries.append
+                add_off = seen_offs.add
+                get_pair = off_to_pair.get
+                prev_end = metadata_end
+                need_sort = False
+                fast_ok = True
+                for index, (name_offset, file_offset, file_size) in enumerate(
+                    struct.iter_unpack("<III", table)
+                ):
+                    pair = get_pair(name_offset)
+                    if pair is None or name_offset in seen_offs:
+                        fast_ok = False
+                        break
+                    add_off(name_offset)
+                    name_bytes, name = pair
+                    file_end = file_offset + file_size
+                    if (
+                        file_offset < metadata_end
+                        or file_end < file_offset
+                        or file_end > total_size
+                    ):
+                        raise BinArchiveError(f"BIN 资源 {name} 的数据范围越界")
+                    if file_offset < prev_end:
+                        need_sort = True
+                    else:
+                        prev_end = file_end
+                    append_entry(
+                        _BinEntryIndex(
+                            index=index,
+                            name=name,
+                            name_bytes=name_bytes,
+                            name_offset=name_offset,
+                            file_offset=file_offset,
+                            file_size=file_size,
+                        )
+                    )
+                if fast_ok:
+                    if need_sort:
+                        ranges = sorted(
+                            (e.file_offset, e.file_offset + e.file_size, e.index, e.name)
+                            for e in entries
+                        )
+                        for left, right in zip(ranges, ranges[1:]):
+                            if right[0] < left[1]:
+                                raise BinArchiveError(
+                                    f"BIN 资源数据重叠: 第 {left[2]} 项 {left[3]} 与"
+                                    f"第 {right[2]} 项 {right[3]}"
+                                )
+                    return _BinArchiveIndex(tuple(entries), names_size, metadata_end)
+
+    entries = []
+    seen_names = set()
+    ranges = []
+    find_nul = names_blob.find
+    append_range = ranges.append
+    append_entry = entries.append
+    add_seen = seen_names.add
+    for index, (name_offset, file_offset, file_size) in enumerate(
+        struct.iter_unpack("<III", table)
+    ):
         if name_offset >= names_size:
             raise BinArchiveError(f"BIN 第 {index} 项名称偏移越界")
-        name_end = names_blob.find(b"\0", name_offset)
+        name_end = find_nul(b"\0", name_offset)
         if name_end < 0:
             raise BinArchiveError(f"BIN 第 {index} 项名称未终止")
         name_bytes = names_blob[name_offset:name_end]
@@ -275,7 +354,7 @@ def _parse_directory_index(metadata: bytes, total_size: int) -> _BinArchiveIndex
             raise BinArchiveError(f"BIN 第 {index} 项名称为空")
         if name_bytes in seen_names:
             raise BinArchiveError(f"BIN 含重复资源名: {name_bytes!r}")
-        seen_names.add(name_bytes)
+        add_seen(name_bytes)
         try:
             name = name_bytes.decode("cp932")
         except UnicodeDecodeError as exc:
@@ -289,8 +368,8 @@ def _parse_directory_index(metadata: bytes, total_size: int) -> _BinArchiveIndex
             or file_end > total_size
         ):
             raise BinArchiveError(f"BIN 资源 {name} 的数据范围越界")
-        ranges.append((file_offset, file_end, index, name))
-        entries.append(
+        append_range((file_offset, file_end, index, name))
+        append_entry(
             _BinEntryIndex(
                 index=index,
                 name=name,
@@ -300,7 +379,7 @@ def _parse_directory_index(metadata: bytes, total_size: int) -> _BinArchiveIndex
                 file_size=file_size,
             )
         )
-    ranges.sort(key=lambda item: (item[0], item[1]))
+    ranges.sort()
     for left, right in zip(ranges, ranges[1:]):
         if right[0] < left[1]:
             raise BinArchiveError(
@@ -340,16 +419,19 @@ def _read_exact(handle: BinaryIO, size: int, label: str) -> bytes:
     return value
 
 
-def _parse_archive_file_index(
+def _read_archive_file_metadata(
     path: str | Path,
-) -> tuple[_BinArchiveIndex, int, bytes, os.stat_result]:
-    """Read and validate only one BIN's directory region from disk."""
+    *,
+    resolved: Path | None = None,
+    before_stat: os.stat_result | None = None,
+) -> tuple[bytes, int, os.stat_result]:
+    """Read one BIN's header, directory table, and name blob in minimal syscalls."""
 
-    archive_path = Path(path).expanduser().resolve()
+    archive_path = resolved if resolved is not None else Path(path).expanduser().resolve()
     if archive_path.is_symlink() or not archive_path.is_file():
         raise BinArchiveError(f"BIN 文件不存在或不是普通文件: {archive_path}")
     try:
-        before = archive_path.stat()
+        before = before_stat if before_stat is not None else archive_path.stat()
         total_size = int(before.st_size)
         with archive_path.open("rb") as handle:
             header = _read_exact(handle, 8, "BIN 文件头")
@@ -358,8 +440,11 @@ def _parse_archive_file_index(
             metadata_end = 8 + table_size + names_size
             if metadata_end < 8 or metadata_end > total_size:
                 raise BinArchiveError("BIN 表或名称区越界")
-            table = _read_exact(handle, table_size, "BIN 目录表")
-            names_blob = _read_exact(handle, names_size, "BIN 名称区")
+            body_size = table_size + names_size
+            body = handle.read(body_size)
+            if len(body) != body_size:
+                label = "BIN 目录表" if len(body) < table_size else "BIN 名称区"
+                raise BinArchiveError(f"{label}被截断")
         after = archive_path.stat()
         if ((before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns)
                 != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns)):
@@ -369,7 +454,84 @@ def _parse_archive_file_index(
     except OSError as exc:
         raise BinArchiveError(f"无法读取 BIN 目录: {archive_path}") from exc
 
-    metadata = header + table + names_blob
+    return header + body, total_size, before
+
+
+def _parse_directory_rows(
+    metadata: bytes,
+    total_size: int,
+) -> tuple[tuple[int, int, str], ...]:
+    """Validated ``(offset, size, name)`` rows without intermediate index objects."""
+
+    count, names_size = struct.unpack_from("<II", metadata, 0)
+    table_end = 8 + count * 12
+    metadata_end = table_end + names_size
+    if metadata_end != len(metadata) or metadata_end > total_size:
+        raise BinArchiveError("BIN 表或名称区越界")
+    if count > 0 and names_size > 0 and metadata[metadata_end - 1] == 0:
+        names_blob = metadata[table_end:metadata_end]
+        raw_names = names_blob[:-1].split(b"\0")
+        if len(raw_names) == count and all(raw_names) and len(set(raw_names)) == count:
+            try:
+                decoded_names = names_blob[:-1].decode("cp932").split("\0")
+            except UnicodeDecodeError:
+                decoded_names = None
+            if decoded_names is not None and len(decoded_names) == count:
+                off_to_name: dict[int, str] = {}
+                pos = 0
+                for rb, dec in zip(raw_names, decoded_names):
+                    off_to_name[pos] = dec
+                    pos += len(rb) + 1
+                table = memoryview(metadata)[8:table_end]
+                rows: list[tuple[int, int, str]] = []
+                seen_offs: set[int] = set()
+                append_row = rows.append
+                add_off = seen_offs.add
+                get_name = off_to_name.get
+                prev_end = metadata_end
+                need_sort = False
+                fast_ok = True
+                for name_offset, file_offset, file_size in struct.iter_unpack("<III", table):
+                    name = get_name(name_offset)
+                    if name is None or name_offset in seen_offs:
+                        fast_ok = False
+                        break
+                    add_off(name_offset)
+                    file_end = file_offset + file_size
+                    if (
+                        file_offset < metadata_end
+                        or file_end < file_offset
+                        or file_end > total_size
+                    ):
+                        raise BinArchiveError(f"BIN 资源 {name} 的数据范围越界")
+                    if file_offset < prev_end:
+                        need_sort = True
+                    else:
+                        prev_end = file_end
+                    append_row((file_offset, file_size, name))
+                if fast_ok:
+                    if need_sort:
+                        ranges = sorted(
+                            (r[0], r[0] + r[1], i, r[2])
+                            for i, r in enumerate(rows)
+                        )
+                        for left, right in zip(ranges, ranges[1:]):
+                            if right[0] < left[1]:
+                                raise BinArchiveError(
+                                    f"BIN 资源数据重叠: 第 {left[2]} 项 {left[3]} 与"
+                                    f"第 {right[2]} 项 {right[3]}"
+                                )
+                    return tuple(rows)
+    index = _directory_index(metadata, total_size)
+    return tuple((item.file_offset, item.file_size, item.name) for item in index.entries)
+
+
+def _parse_archive_file_index(
+    path: str | Path,
+) -> tuple[_BinArchiveIndex, int, bytes, os.stat_result]:
+    """Read and validate only one BIN's directory region from disk."""
+
+    metadata, total_size, before = _read_archive_file_metadata(path)
     return _directory_index(metadata, total_size), total_size, metadata, before
 
 
@@ -392,11 +554,42 @@ def archive_entry_table_file(
     bytes in place and append new payloads at EOF.
     """
 
-    index, _size, _metadata, _stat = _parse_archive_file_index(path)
-    return tuple(
-        (item.file_offset, item.file_size, item.name)
-        for item in index.entries
+    resolved: Path | None = None
+    st: os.stat_result | None = None
+    try:
+        resolved = Path(path).expanduser().resolve()
+        st = resolved.stat()
+        cache_key = (str(resolved), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    except OSError:
+        cache_key = None
+    if cache_key is not None:
+        with _ENTRY_TABLE_CACHE_LOCK:
+            cached = _ENTRY_TABLE_CACHE.get(cache_key)
+            if cached is not None:
+                _ENTRY_TABLE_CACHE.move_to_end(cache_key)
+                return cached
+
+    metadata, total_size, parsed_stat = _read_archive_file_metadata(
+        path,
+        resolved=resolved,
+        before_stat=st,
     )
+    rows = _parse_directory_rows(metadata, total_size)
+    if cache_key is not None:
+        parsed_key = (
+            cache_key[0],
+            parsed_stat.st_dev,
+            parsed_stat.st_ino,
+            parsed_stat.st_size,
+            parsed_stat.st_mtime_ns,
+            parsed_stat.st_ctime_ns,
+        )
+        with _ENTRY_TABLE_CACHE_LOCK:
+            _ENTRY_TABLE_CACHE[parsed_key] = rows
+            _ENTRY_TABLE_CACHE.move_to_end(parsed_key)
+            while len(_ENTRY_TABLE_CACHE) > _ENTRY_TABLE_CACHE_LIMIT:
+                _ENTRY_TABLE_CACHE.popitem(last=False)
+    return rows
 
 
 def archive_directory_identity_file(

@@ -7,13 +7,14 @@ also bound; this is not permission to lift the GUI portrait-output restriction.
 """
 from __future__ import annotations
 
+from bisect import bisect_right
 from dataclasses import dataclass, replace
 import hashlib
 from itertools import combinations
 from typing import Mapping
 
 from .hcb import HcbDocument
-from .hoshimemo_scene_hook import _arguments, _pop_global, _push_global
+from .hoshimemo_scene_hook import _arguments, _call, _pop_global, _push_global
 from .native_call_flow import NativeFunctionFlow
 from .native_portrait_carriers import carrier_layout, plain_carrier_constants, carrier_lifecycle_targets
 from .native_portrait_handles import extract_dispatcher_handles, handles_conflict
@@ -26,7 +27,7 @@ from .native_portrait_acceptance import (
     _instructions_in_range,
     _integer_value,
     _region_from_discovery, _selector_branch, _selector_cache_guard,
-    _selector_pre_scene_clear_evidence, _selector_state_isolation,
+    _selector_pre_scene_clear_evidence, _selector_state_isolation, call_sites,
 )
 
 
@@ -101,6 +102,198 @@ def slots_conflict(left, right):
         or bool(set(right.global_ids) & set(left.read_global_ids)))
 
 
+def _prove_immediate_apply_skips_wait(analysis, by_start, apply_delegate, apply_count):
+    """Prove from the target's apply delegate that arg0=1 bypasses all waits."""
+    if apply_delegate is None or apply_count < 2 or apply_delegate.args != apply_count:
+        return None
+    body = apply_delegate.instructions
+    arg0_slot = -(apply_delegate.args + 1)
+    bound = None
+    for i in range(len(body) - 9):
+        if (body[i].mnemonic == "push_stack" and body[i].operands.get("value") == arg0_slot
+                and body[i + 1].mnemonic == "push_nil" and body[i + 2].mnemonic == "set_e"
+                and body[i + 3].mnemonic == "jz"
+                and _integer_value(body[i + 4]) is not None and _integer_value(body[i + 4]) >= 2
+                and body[i + 5].mnemonic == "pop_global" and body[i + 6].mnemonic == "jmp"
+                and body[i + 3].operands.get("target") == body[i + 7].offset
+                and body[i + 7].mnemonic == "push_stack" and body[i + 7].operands.get("value") == arg0_slot
+                and body[i + 8].mnemonic == "pop_global"
+                and body[i + 8].operands.get("value") == body[i + 5].operands.get("value")
+                and i + 9 < len(body) and body[i + 6].operands.get("target") == body[i + 9].offset):
+            if bound is not None:
+                return None
+            bound = (int(body[i + 5].operands["value"]), int(_integer_value(body[i + 4])), i + 9)
+    if bound is None:
+        return None
+    duration_global, default_ms, after_bind = bound
+    # Verify no subsequent write to duration_global can raise a value of 1 above 1.
+    for i in range(after_bind, len(body)):
+        if body[i].mnemonic != "pop_global" or body[i].operands.get("value") != duration_global:
+            continue
+        if i >= 1 and _integer_value(body[i - 1]) == 1:
+            continue
+        if (i >= 5 and body[i - 5].mnemonic == "push_global"
+                and body[i - 5].operands.get("value") == duration_global
+                and _integer_value(body[i - 4]) is not None and _integer_value(body[i - 4]) > 0
+                and body[i - 3].mnemonic == "div"
+                and _integer_value(body[i - 2]) is not None
+                and 0 <= _integer_value(body[i - 2]) <= _integer_value(body[i - 4])
+                and body[i - 1].mnemonic == "mul"):
+            continue
+        return None
+    # Collect all wait/yield syscalls and transitive yielding callees.
+    syscalls = analysis.header.syscalls
+    wait_names = {s.name for s in syscalls if "Wait" in s.name or "Next" in s.name}
+    yield_cache = {}
+
+    def yields(addr, stack=()):
+        if addr in yield_cache:
+            return yield_cache[addr]
+        if addr in stack:
+            return True
+        span = by_start.get(addr)
+        if span is None:
+            return None
+        for ins in span.instructions:
+            if ins.mnemonic == "syscall" and syscalls[ins.operands["id"]].name in wait_names:
+                yield_cache[addr] = True
+                return True
+            if ins.mnemonic == "call":
+                sub = yields(int(ins.operands["target"]), (*stack, addr))
+                if sub is None:
+                    return None
+                if sub:
+                    yield_cache[addr] = True
+                    return True
+        yield_cache[addr] = False
+        return False
+
+    wait_sites = []
+    for ins in body:
+        if ins.mnemonic == "syscall" and syscalls[ins.operands["id"]].name in wait_names:
+            wait_sites.append(ins.offset)
+        elif ins.mnemonic == "call":
+            sub = yields(int(ins.operands["target"]))
+            if sub is None:
+                return None
+            if sub:
+                wait_sites.append(ins.offset)
+    if not wait_sites:
+        return None
+    guards = []
+    for i in range(len(body) - 3):
+        if (body[i].mnemonic == "push_global" and body[i].operands.get("value") == duration_global
+                and _integer_value(body[i + 1]) == 2 and body[i + 2].mnemonic == "set_ge"
+                and body[i + 3].mnemonic == "jz"):
+            guard_off = body[i].offset
+            skip_target = int(body[i + 3].operands["target"])
+            if skip_target <= guard_off:
+                continue
+            # Ensure single-entry region: no jump from outside lands inside (guard_off, skip_target).
+            outside_entry = any(
+                ins.mnemonic in ("jmp", "jz")
+                and (ins.offset < guard_off or ins.offset >= skip_target)
+                and guard_off < int(ins.operands["target"]) < skip_target
+                for ins in body
+            )
+            if not outside_entry:
+                guards.append((guard_off, skip_target))
+    matched_guards = []
+    for w_off in wait_sites:
+        covering = [g for g in guards if g[0] < w_off < g[1]]
+        if not covering:
+            return None
+        matched_guards.append(covering[-1])
+    return dict(
+        duration_global=duration_global,
+        default_duration_ms=default_ms,
+        wait_site_offsets=wait_sites,
+        guard_ranges=[[g[0], g[1]] for g in sorted(set(matched_guards))],
+    )
+
+
+def _native_entry_batch_contract(source, analysis, spans, by_start, *,
+                                 clear_target, apply_target, apply_count, apply_delegate):
+    """Extract target-HCB evidence for multi-clear single-apply and immediate 1ms apply."""
+    if apply_count not in (2, 3, 4):
+        return None
+    instructions = analysis.instructions
+    span_starts = [s.start for s in spans]
+    jump_targets_cache = {}
+
+    def span_jump_targets(offset):
+        pos = bisect_right(span_starts, offset) - 1
+        if pos < 0:
+            return None
+        span = spans[pos]
+        if not span.start <= offset < span.end:
+            return None
+        targets = jump_targets_cache.get(span.start)
+        if targets is None:
+            targets = {int(x.operands["target"]) for x in span.instructions if x.mnemonic in ("jmp", "jz")}
+            jump_targets_cache[span.start] = targets
+        return targets
+
+    batch_offsets = []
+    one_ms_offsets = []
+    one_ms_tail_expected = _arguments([1, *([None] * (apply_count - 1))]) + _call(apply_target)
+    nil_tail_expected = _arguments([None] * apply_count) + _call(apply_target)
+    for call_index in call_sites(analysis).get(int(apply_target), ()):
+        if call_index < apply_count + 3:
+            continue
+        arg_slice = instructions[call_index - apply_count:call_index]
+        if all(x.mnemonic == "push_nil" for x in arg_slice):
+            mode = "nil"
+        elif (_integer_value(arg_slice[0]) == 1
+              and all(x.mnemonic == "push_nil" for x in arg_slice[1:])):
+            mode = "one_ms"
+        else:
+            continue
+        cursor = call_index - apply_count
+        selectors = []
+        while cursor >= 3:
+            first, second, clear_call = instructions[cursor - 3:cursor]
+            sel = _integer_value(first)
+            if (sel is None or sel <= 0 or second.mnemonic != "push_nil"
+                    or clear_call.mnemonic != "call"
+                    or int(clear_call.operands.get("target", -1)) != int(clear_target)):
+                break
+            selectors.append(sel)
+            cursor -= 3
+        if not selectors or len(set(selectors)) != len(selectors):
+            continue
+        seq = instructions[cursor:call_index + 1]
+        start, end = seq[0].offset, seq[-1].offset + seq[-1].size
+        entries = span_jump_targets(start)
+        if entries is None or any(start < target < end for target in entries):
+            continue
+        raw = b"".join(x.raw for x in seq)
+        if (analysis.original_bytes[start:end] != raw
+                or source.original_bytes[start:end] != raw):
+            continue
+        if len(selectors) >= 2:
+            batch_offsets.append(start)
+        if mode == "one_ms" and raw.endswith(one_ms_tail_expected):
+            one_ms_offsets.append(start)
+    wait_proof = (_prove_immediate_apply_skips_wait(analysis, by_start, apply_delegate, apply_count)
+                  if one_ms_offsets else None)
+    if not batch_offsets and wait_proof is None:
+        return None
+    immediate_supported = bool(one_ms_offsets and wait_proof is not None)
+    return dict(
+        batch_supported=bool(batch_offsets),
+        batch_site_count=len(batch_offsets),
+        batch_site_offsets=batch_offsets[:16],
+        immediate_apply_supported=immediate_supported,
+        immediate_apply_bytes=one_ms_tail_expected if immediate_supported else b"",
+        immediate_apply_arguments=[1, *([None] * (apply_count - 1))] if immediate_supported else None,
+        immediate_apply_site_count=len(one_ms_offsets),
+        immediate_apply_site_offsets=one_ms_offsets[:16],
+        immediate_apply_wait_proof=wait_proof,
+        nil_apply_bytes=nil_tail_expected,
+    )
+
+
 def _native_cleanup_plan(selected):
     """Exact-cover cleanup: no foreign actor or repeated overlapping batch."""
     selectors = {x.selector for x in selected}
@@ -148,7 +341,7 @@ def allocate_native_slots(slots, actor_ids):
 
 class NativePortraitSlots:
     def __init__(self, source: HcbDocument, analysis: HcbDocument, discovery, *,
-                 with_handle_flow=False, runtime_context=None):
+                 with_handle_flow=False, runtime_context=None, fast_portrait_entry=False):
         if not isinstance(source, HcbDocument) or not isinstance(analysis, HcbDocument):
             raise NativePortraitAcceptanceError("角色槽提取缺少目标 HCB。")
         from .native_script_state import validate_native_script_pair
@@ -280,6 +473,13 @@ class NativePortraitSlots:
         self.analysis_sha256 = analysis.source_sha256
         self._source_bytes = source.original_bytes
         self.clear_target, self.apply_target, self.apply_count = clear, apply, apply_count
+        apply_delegate_info = lifecycle.get("delegates", {}).get("apply")
+        apply_delegate_span = by_start.get(int(apply_delegate_info["start"])) if apply_delegate_info else None
+        self._entry_batch_contract = _native_entry_batch_contract(
+            source, analysis, spans, by_start,
+            clear_target=clear, apply_target=apply, apply_count=apply_count,
+            apply_delegate=apply_delegate_span,
+        ) if fast_portrait_entry else None
         self.with_handle_flow = bool(with_handle_flow)
         self._state_closure = (NativeScriptStateClosure(source, analysis, [start, clear, apply],
                                runtime_context=runtime_context)
@@ -366,15 +566,37 @@ class NativePortraitSlots:
         # Batch-only slots may be cleaned only together with every member of
         # that exact original transaction. Never split it or replace its modes.
         cleanup_codes, batches_used = [], []
-        for cleanup in cleanup_plan:
-            raw = bytes.fromhex(cleanup["native_clear_hex"])
-            if len(cleanup["selectors"]) > 1:
-                if (raw != document.original_bytes[cleanup["start"]:cleanup["end"]]
-                        or hashlib.sha256(raw).hexdigest() != cleanup["byte_sha256"]):
-                    raise NativePortraitAcceptanceError("原生批量清场证据已漂移。")
-                batches_used.append(dict(selectors=cleanup["selectors"], start=cleanup["start"],
-                    byte_sha256=cleanup["byte_sha256"], clears=cleanup["clears"]))
-            cleanup_codes.append(raw)
+        entry_contract = getattr(self, "_entry_batch_contract", None) if entry_all else None
+        entry_batched = False
+        entry_immediate_used = False
+        entry_apply_arguments = None
+        if entry_contract and entry_contract["immediate_apply_supported"]:
+            nil_tail = entry_contract["nil_apply_bytes"]
+            prefixes = [_arguments([row["selectors"][0], None]) + _call(self.clear_target)
+                        for row in cleanup_plan]
+            # Only combine the ordinary single-slot clears. Keep a mixed
+            # plan in its original order with its native transaction boundaries.
+            simple = all(len(row["selectors"]) == 1 and
+                         bytes.fromhex(row["native_clear_hex"]) == prefix + nil_tail
+                         for row, prefix in zip(cleanup_plan, prefixes))
+            if simple:
+                immediate = entry_contract["immediate_apply_bytes"]
+                entry_batched = entry_contract["batch_supported"] and len(prefixes) > 1
+                cleanup_codes = ([b"".join(prefixes) + immediate] if entry_batched
+                                 else [prefix + immediate for prefix in prefixes])
+                entry_immediate_used = True
+                entry_apply_arguments = entry_contract["immediate_apply_arguments"]
+        if not entry_immediate_used:
+            for cleanup in cleanup_plan:
+                raw = bytes.fromhex(cleanup["native_clear_hex"])
+                if len(cleanup["selectors"]) > 1:
+                    if (raw != document.original_bytes[cleanup["start"]:cleanup["end"]]
+                            or hashlib.sha256(raw).hexdigest() != cleanup["byte_sha256"]):
+                        raise NativePortraitAcceptanceError("原生批量清场证据已漂移。")
+                    batches_used.append(dict(selectors=cleanup["selectors"], start=cleanup["start"],
+                        byte_sha256=cleanup["byte_sha256"], clears=cleanup["clears"]))
+                cleanup_codes.append(raw)
+        entry_apply_invocations = len(cleanup_codes)
         clear = b"".join(cleanup_codes)
         rearm = b"".join(_arguments([None]) + _pop_global(slot.cache_global_id) for slot in selected)
         report = dict(schema=SCHEMA, assignments={a: s.selector for a, s in assignments.items()},
@@ -386,7 +608,17 @@ class NativePortraitSlots:
             shared_scene_global_ids=sorted(set(globals_) - selector_globals - guard_globals),
             global_snapshot_scope="conservative_script_closure" if closure else "selected_dispatcher_fields_only",
             engine_resource_restoration_proven=False,
-            header_unchanged=True, exact_native_clear_sequences_repeated=True,
+            header_unchanged=True,
+            exact_native_clear_sequences_repeated=not (entry_batched or entry_immediate_used),
+            entry_clear_batched_single_apply=entry_batched,
+            entry_clear_immediate_apply_used=entry_immediate_used,
+            entry_clear_apply_invocations=entry_apply_invocations,
+            entry_clear_apply_arguments=entry_apply_arguments,
+            entry_clear_batch_evidence_count=entry_contract["batch_site_count"] if entry_contract else 0,
+            entry_clear_immediate_apply_evidence_count=(
+                entry_contract["immediate_apply_site_count"] if entry_contract else 0),
+            entry_clear_immediate_apply_wait_proof=(
+                entry_contract["immediate_apply_wait_proof"] if entry_contract else None),
             whole_native_batches_preserved=batches_used,
             unselected_selectors_explicitly_cleared=False,
             callee_effects_on_unselected_selectors_verified=False,

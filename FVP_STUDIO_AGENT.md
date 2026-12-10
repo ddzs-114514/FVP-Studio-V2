@@ -24,6 +24,13 @@
 | `state` | 返回窗口 PID、版本、工程、场景、节拍、动作、未保存状态、未提交草稿、试演状态、撤销与重做可用性。 |
 | `project.read`、`scene.read` | 读取内存中已提交的编辑，包含尚未保存的内容。`scene.read` 可指定 `scene`。 |
 | `project.open` | 提供工程 JSON 的绝对路径 `path`。可从空窗口打开；当前有未保存修改时会返回原因。 |
+| `hcb.import` | 用原作 HCB 或汉化 patch.dat 的绝对路径 `path` 和首尾句号 `first`、`last` 导入连续选段。检查返回的 `gaps`、`warnings` 和 `partial`。 |
+| `hcb.options` | 读取选段内的立绘角色 `options.actors`、原作可选素材 `options.choices` 和已保存的 `plan`。 |
+| `hcb.recast` | 提交完整 `plan`。键是原角色编号字符串，值包含目标编号 `actor` 和 `frames`。将该角色每个 `used` 三元组以「姿势/服装/表情」为键，对应到新的三个整数。传空对象恢复原立绘。台词、姓名和声音独立保留。 |
+| `hcb.export` | `folder` 指向已存在的独立目录，导出当前时间线的完整 HCB，修改配套汉化文本时可同时输出 patch.dat。返回 `files`，遇到同名文件会停止。 |
+| `beat.duplicate` | 用 `beat` 指定原作台词节拍 ID，在后面复制一组台词、配音、动作和附属过场。返回的 `state.beat` 是新节拍 ID。 |
+| `beat.move` | 用 `beat` 指定节拍 ID，`direction` 传 `up` 或 `down`。原作台词和附属过场一起对调。可用 `undo` 撤销，跨分支等无法安全写回的改动在导出时会被拦截。 |
+| `beats.delete` | 原作选段内按 `ids` 删除一个或多个台词节拍，例如 `["b-line-8700","b-line-8701"]`。附属转场一起删除，相邻缺口自动合并。一次请求可一次撤销。导出遇到无法安全跳过的原作逻辑会停止。 |
 | `select` | 用 `scene`、可选的 `beat`、`action` 切换当前选择；嵌套分支会随选择展开。 |
 | `line.edit` | 编辑当前选中的台词，提供 `text`、`speaker` 中的一项或两项。 |
 | `scene.apply` | 将 `scene.read` 返回的完整场景放进 `value`，编辑所需的字段后提交。同一场景 ID，包含演员、节拍、动作、选项分支和出口。保留其他字段。提交前走工程和路线校验，一次提交产生一条窗口撤销记录。 |

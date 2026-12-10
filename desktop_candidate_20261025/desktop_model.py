@@ -12,9 +12,11 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+from json.encoder import encode_basestring as _encode_basestring
 import math
 import os
 import re
+import struct
 from collections import Counter
 from decimal import Decimal
 
@@ -74,14 +76,35 @@ EVIDENCE = {'form': '来源景别已核对', 'reference': '来源参考构图', 
 TYPE_LABEL = {'enter': '入场', 'exit': '退场', 'move': '移动', 'fade': '透明度', 'scale': '缩放', 'depth': '景深',
               'tilt': '倾斜', 'sway': '持续运动', 'nod': '点头', 'expr': '表情', 'swap': '换装', 'camera': '镜头', 'bg': '切换背景',
               'bgblur': '背景模糊', 'cg': '显示 CG', 'cgexit': 'CG 退场', 'cgxf': 'CG 构图', 'bgm': '音乐', 'se': '音效',
-              'particle': '粒子'}
+              'particle': '粒子', 'tint': '立绘调色', 'actorFx': '角色特效', 'stageFx': '画面特效'}
 # 第二十六阶段：粒子动作（输出目标的原作预设）的固定形状：p＝{op, preset, targetId}，dur 0、curve 2（见 desktop_particles）
+SAKURA_PARTICLES = {20000100: 'snow300', 10000200: 'particle000'}
+
+
+def particle_layers(P, preset):
+    origin = P.data.get('originalHcb') if P else None
+    if not origin or origin.get('sourceId') != 'sakura':
+        return ()
+    catalog = origin.get('particleLayers')
+    layers = catalog.get(str(preset)) if is_obj(catalog) else None
+    if (isinstance(layers, list) and len(layers) == 2 and
+            all(is_obj(layer) and is_str(layer.get('name')) and layer['name'] in origin['images']
+                and all(is_int(layer.get(k)) for k in ('vx', 'vy', 'alpha', 'count'))
+                and 0 <= layer['count'] <= 4096 and 0 <= layer['alpha'] <= 255 for layer in layers)):
+        return layers
+    return ()
+
+
+def particle_preview(P, preset):
+    return preset in SAKURA_PARTICLES or bool(particle_layers(P, preset))
+
+
 PT_P_KEYS, PT_OPS, PT_I32 = ('op', 'preset', 'targetId'), ('start', 'stop'), (-2 ** 31, 2 ** 31 - 1)
 SWAY_LABEL = {'r': '左右摇摆', 'y': '上下往返'}
 SWAY_DIR = {'right': '先向右', 'left': '先向左', 'up': '先向上', 'down': '先向下'}
 ENTER_LABEL = {'fade': '淡入', 'slideL': '从左滑入', 'slideR': '从右滑入', 'cut': '直接出现'}
 EXIT_LABEL = {'fade': '淡出', 'slideL': '向左滑出', 'slideR': '向右滑出', 'cut': '直接消失'}
-TRANS_LABEL = {'black_out': '黑场淡出', 'white_out': '白场淡出', 'reveal': '淡入恢复', 'black_return': '黑场过渡',
+TRANS_LABEL = {'black_out': '黑场淡出', 'white_out': '白场淡出', 'color_out': '彩色淡出', 'reveal': '淡入恢复', 'black_return': '黑场过渡',
                'white_return': '白场过渡', 'dissolve': '溶解', 'mask': '原作遮罩'}
 # 场景内原作遮罩（第十一阶段）：转场节拍 method＝mask、mask＝输出目标目录里的遮罩 ID、dur 100～3000 整数；
 # 同拍换背景必须直接切换（0 ms）。空的遮罩拍＝当前画面到当前画面（不会变黑）。
@@ -142,9 +165,10 @@ GX_DEF_KEYS = ('source', 'category', 'archive', 'resource', 'frame', 'frame_coun
 
 AU_LOCAL_SRC = 'project-audio'
 AU_DUR_MAX = 6000
+ORIGINAL_AUDIO_MAX = 60000
 AU_KIND = {'bgm': '音乐', 'se': '音效', 'voice': '配音'}
 AU_FORMATS = ('ogg', 'wav', 'mp3', 'flac')
-AU_ARCHIVES = {'bgm': ('bgm.bin', 'bgm2.bin'), 'se': ('se.bin',), 'voice': ('voice.bin', 'voice2.bin')}
+AU_ARCHIVES = {'bgm': ('bgm.bin', 'bgm2.bin'), 'se': ('se.bin', 'se_env.bin'), 'voice': ('voice.bin', 'voice2.bin')}
 AU_DEF_KEYS = ('name', 'kind', 'source', 'archive', 'resource', 'sha256', 'size', 'format', 'mime', 'local')
 AU_P_KEYS = ('op', 'asset', 'volume', 'loop')
 AU_OPS = {'bgm': ('play', 'restart', 'volume', 'keep', 'stop'), 'se': ('play', 'stop')}
@@ -181,35 +205,51 @@ class _Missing:
 MISSING = _Missing()
 
 
+def _int_fits_float(v):
+    try:
+        float(v)
+        return True
+    except OverflowError:
+        return False
+
+
 def _g(o, k):
+    if type(o) is dict:
+        return o.get(k, MISSING)
     return o[k] if isinstance(o, dict) and k in o else MISSING
 
 
 def is_obj(v):
-    return isinstance(v, dict)
+    return type(v) is dict or isinstance(v, dict)
 
 
 def is_str(v):
-    return isinstance(v, str)
+    return type(v) is str or isinstance(v, str)
 
 
 def is_num(v):
+    t = type(v)
+    if t is int:
+        return v.bit_length() < 1024 or _int_fits_float(v)
+    if t is float:
+        return math.isfinite(v)
     if isinstance(v, bool):
         return False
     if isinstance(v, int):
-        try:
-            float(v)
-            return True
-        except OverflowError:
-            return False
+        return _int_fits_float(v)
     return isinstance(v, float) and math.isfinite(v)
 
 
 def is_int(v):
+    t = type(v)
+    if t is int:
+        return v.bit_length() < 1024 or _int_fits_float(v)
+    if t is float:
+        return math.isfinite(v) and v.is_integer()
     if isinstance(v, bool):
         return False
     if isinstance(v, int):
-        return is_num(v)
+        return _int_fits_float(v)
     return isinstance(v, float) and math.isfinite(v) and v.is_integer()
 
 
@@ -222,11 +262,11 @@ def nullish(v):
 
 
 def has(o, k):
-    return isinstance(o, dict) and isinstance(k, str) and k in o
+    return (type(o) is dict or isinstance(o, dict)) and (type(k) is str or isinstance(k, str)) and k in o
 
 
 def full(rx, v):
-    return isinstance(v, str) and rx.fullmatch(v) is not None
+    return (type(v) is str or isinstance(v, str)) and rx.fullmatch(v) is not None
 
 
 def clamp(v, lo, hi):
@@ -248,10 +288,18 @@ _INDEX_KEY = re.compile(r'0|[1-9][0-9]*')
 def js_keys(o):
     """Object.keys 的顺序：数组下标形式的键按数值在前，其余按插入顺序。"""
     ks = list(o.keys())
+    has_digit = False
+    for k in ks:
+        if k and '0' <= k[0] <= '9':
+            has_digit = True
+            break
+    if not has_digit:
+        return ks
     idx = [k for k in ks if _INDEX_KEY.fullmatch(k) and int(k) < 4294967295]
     if not idx:
         return ks
-    rest = [k for k in ks if k not in set(idx)]
+    idx_set = set(idx)
+    rest = [k for k in ks if k not in idx_set]
     return sorted(idx, key=int) + rest
 
 
@@ -282,13 +330,62 @@ def _js_num(x):
 _LONE_SURROGATE = re.compile('[\ud800-\udfff]')
 
 
+def _escape_surrogates(out):
+    try:
+        out.encode('utf-8')
+        return out
+    except UnicodeEncodeError:
+        return _LONE_SURROGATE.sub(lambda m: '\\u%04x' % ord(m.group(0)), out)
+
+
 def js_str(s):
     """JSON.stringify 的字符串写法（落单的代理码元按 JS 写成 \\uXXXX，可以编码成 UTF-8）。"""
-    return _LONE_SURROGATE.sub(lambda m: '\\u%04x' % ord(m.group(0)), json.dumps(s, ensure_ascii=False))
+    return _escape_surrogates(_encode_basestring(s))
 
 
-def js_stringify(v):
-    """JSON.stringify(v)（无缩进）；undefined 返回 None。"""
+def _can_fast_json(v):
+    stack = [v]
+    isfinite = math.isfinite
+    while stack:
+        x = stack.pop()
+        t = type(x)
+        if t is dict:
+            for k, val in x.items():
+                if type(k) is not str or (k and '0' <= k[0] <= '9'):
+                    return False
+                tv = type(val)
+                if tv is str or tv is int or tv is bool or val is None:
+                    continue
+                if tv is dict or tv is list:
+                    stack.append(val)
+                elif tv is float:
+                    if not isfinite(val) or str(val) != _js_num(val):
+                        return False
+                else:
+                    return False
+        elif t is list:
+            for val in x:
+                tv = type(val)
+                if tv is str or tv is int or tv is bool or val is None:
+                    continue
+                if tv is dict or tv is list:
+                    stack.append(val)
+                elif tv is float:
+                    if not isfinite(val) or str(val) != _js_num(val):
+                        return False
+                else:
+                    return False
+        elif t is str or t is int or t is bool or x is None:
+            continue
+        elif t is float:
+            if not isfinite(x) or str(x) != _js_num(x):
+                return False
+        else:
+            return False
+    return True
+
+
+def _js_stringify_slow(v):
     if v is MISSING:
         return None
     if v is None:
@@ -302,15 +399,25 @@ def js_stringify(v):
     if isinstance(v, str):
         return js_str(v)
     if isinstance(v, list):
-        return '[' + ','.join(js_stringify(x) or 'null' for x in v) + ']'
+        return '[' + ','.join(_js_stringify_slow(x) or 'null' for x in v) + ']'
     if isinstance(v, dict):
         parts = []
         for k in js_keys(v):
-            s = js_stringify(v[k])
+            s = _js_stringify_slow(v[k])
             if s is not None:
                 parts.append(js_str(k) + ':' + s)
         return '{' + ','.join(parts) + '}'
     return js_str(str(v))
+
+
+def js_stringify(v):
+    """JSON.stringify(v)（无缩进）；undefined 返回 None。"""
+    t = type(v)
+    if t is dict or t is list:
+        if _can_fast_json(v):
+            return _escape_surrogates(json.dumps(v, ensure_ascii=False, separators=(',', ':')))
+        return _js_stringify_slow(v)
+    return _js_stringify_slow(v)
 
 
 def js_pretty(v, indent=' ', level=0):
@@ -334,10 +441,34 @@ def fnv1a(s):
     """与现行 Studio 相同的 fnv1a32（按 UTF-16 码元）。"""
     h = 0x811c9dc5
     b = s.encode('utf-16-le', 'surrogatepass')
-    for i in range(0, len(b), 2):
-        h ^= b[i] | (b[i + 1] << 8)
-        h = (h * 0x01000193) & 0xffffffff
+    mv = memoryview(b)
+    end = len(b) & ~15
+    M = 0xffffffff
+    P = 0x01000193
+    for a, c, d, e, f, g, k, m in struct.iter_unpack('<8H', mv[:end]):
+        h = ((h ^ a) * P) & M
+        h = ((h ^ c) * P) & M
+        h = ((h ^ d) * P) & M
+        h = ((h ^ e) * P) & M
+        h = ((h ^ f) * P) & M
+        h = ((h ^ g) * P) & M
+        h = ((h ^ k) * P) & M
+        h = ((h ^ m) * P) & M
+    for (a,) in struct.iter_unpack('<H', mv[end:]):
+        h = ((h ^ a) * P) & M
     return f'{h:08x}'
+
+
+def _clone_json(v):
+    """独立深拷贝 JSON 文档树（dict/list 全部新建，不可变标量直接复用；非 JSON 类型回退 copy.deepcopy）。"""
+    t = type(v)
+    if t is dict:
+        return {k: _clone_json(val) for k, val in v.items()}
+    if t is list:
+        return [_clone_json(x) for x in v]
+    if t is str or t is int or t is float or t is bool or v is None:
+        return v
+    return copy.deepcopy(v)
 
 
 def show(v):
@@ -356,6 +487,16 @@ def fmt_val(v):
 
 
 # ---------------------------------------------------------------- 字段规则（与现行 Studio 相同）
+_MASK_RE = re.compile(r'diss[0-9]{2,3}')
+_GX_ARCH_RE = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}')
+_GX_RES_BAD_RE = re.compile(r'[\\/\x00-\x1f\x7f]')
+_AU_RES_BAD_RE = re.compile(r'[\\/:\x00-\x1f\x7f]')
+_AU_SCHEME_RE = re.compile(r'[a-z][a-z0-9+.-]*:', re.I)
+_AU_MIME_RE = re.compile(r'audio/[a-z0-9.+-]{1,40}', re.I)
+_MV_RES_BAD_RE = re.compile(r'[\\:\x00-\x1f\x7f]')
+_TX_CH_RE = re.compile(r'(?:第\s*[0-9０-９一二三四五六七八九十百千零〇两]+\s*[章节話话幕回部卷]|(?:chapter|ch\.?)\s*[0-9]+)', re.I)
+
+
 def tx_problem(t):
     if not is_obj(t):
         return '衔接设置 transition 必须是对象（不设置时省略＝黑场 800 ms）'
@@ -371,7 +512,7 @@ def tx_problem(t):
         return '' if num_eq(d, 0) else '直切的 duration_ms 必须是 0'
     if not is_int(d) or d < TX_MIN or d > TX_MAX:
         return f'{TX_LABEL[ty]}的时长必须是 {TX_MIN}～{TX_MAX} 的整数毫秒'
-    if ty == 'mask' and not (is_str(_g(t, 'mask')) and re.fullmatch(r'diss[0-9]{2,3}', t['mask'])):
+    if ty == 'mask' and not (is_str(_g(t, 'mask')) and _MASK_RE.fullmatch(t['mask'])):
         return '遮罩 ID 无效（只能是后端目录里 dissNN 形式的遮罩 ID，不保存路径）'
     return ''
 
@@ -419,6 +560,156 @@ def nod_legs(b, a):
     return d / 2, d / 2
 
 
+def move_segments(a_or_p):
+    """分段移动的 segments 列表；不是分段移动返回 None。
+    约定：type=='move'（或直接传 p），p.x 与 p.y 均为 null 且 p.segments 为非空数组。"""
+    if not is_obj(a_or_p):
+        return None
+    if 'p' in a_or_p and 'type' in a_or_p:
+        if a_or_p.get('type') != 'move':
+            return None
+        q = a_or_p.get('p')
+    else:
+        q = a_or_p
+    if not is_obj(q):
+        return None
+    segs = q.get('segments')
+    if q.get('x') is None and q.get('y') is None and isinstance(segs, list) and segs:
+        return segs
+    return None
+
+
+def move_segments_dur(segs):
+    """分段移动的总时长（各段 dur 之和；全为整数时返回 int）。"""
+    total = 0
+    all_int = True
+    for s in segs or ():
+        if is_obj(s) and is_num(s.get('dur')) and s['dur'] >= 0:
+            d = s['dur']
+            if is_int(d):
+                total += int(d)
+            else:
+                all_int = False
+                total += float(d)
+    return int(total) if all_int else total
+
+
+def move_segments_total(segs):
+    """分段移动的总相对位移 (sum_dx, sum_dy)。"""
+    dx = dy = 0.0
+    for s in segs or ():
+        if is_obj(s):
+            if is_num(s.get('dx')):
+                dx += float(s['dx'])
+            if is_num(s.get('dy')):
+                dy += float(s['dy'])
+    return dx, dy
+
+
+def move_segments_offset(segs, local, done=False):
+    """分段移动在节拍内时刻 local（ms）相对起点的位移 (dx, dy)；各段按序相对上一段终点插值。"""
+    if not segs:
+        return 0.0, 0.0
+    if done:
+        return move_segments_total(segs)
+    total = move_segments_dur(segs)
+    if total <= 0:
+        return move_segments_total(segs)
+    if local is None or local <= 0:
+        return 0.0, 0.0
+    ax = ay = 0.0
+    elapsed = 0.0
+    for s in segs:
+        if not is_obj(s):
+            continue
+        dx = float(s['dx']) if is_num(s.get('dx')) else 0.0
+        dy = float(s['dy']) if is_num(s.get('dy')) else 0.0
+        d = float(s['dur']) if is_num(s.get('dur')) and s['dur'] > 0 else 0.0
+        c = s.get('curve')
+        if d <= 0:
+            ax += dx
+            ay += dy
+            continue
+        if local >= elapsed + d:
+            ax += dx
+            ay += dy
+            elapsed += d
+        else:
+            p = clamp((local - elapsed) / d, 0.0, 1.0)
+            e = p * p if num_eq(c, 2) else 1.0 - (1.0 - p) * (1.0 - p)
+            return ax + dx * e, ay + dy * e
+    return ax, ay
+
+
+def fmt_seg_num(v, signed=False):
+    """分段移动的紧凑数值显示：隐藏冗长小数（最多 1 位，极小非零值保留 2 位），去掉尾部 .0 与 -0。"""
+    if not is_num(v):
+        return fmt_val(v)
+    f = float(v)
+    if abs(f) < 1e-9:
+        return '0'
+    r = round(f, 1)
+    if abs(r) < 1e-9:
+        r = round(f, 2)
+    if abs(r) < 1e-9:
+        return '0'
+    if r.is_integer():
+        s = str(int(r))
+    else:
+        s = f'{r:.2f}'.rstrip('0').rstrip('.')
+    if signed and r > 0:
+        return '+' + s
+    return s
+
+
+def _seg_item_brief(s):
+    dx = float(s['dx']) if is_obj(s) and is_num(s.get('dx')) else 0.0
+    dy = float(s['dy']) if is_obj(s) and is_num(s.get('dy')) else 0.0
+    d = fmt_seg_num(s.get('dur', 0)) if is_obj(s) else '0'
+    hx, hy = abs(dx) > 1e-9, abs(dy) > 1e-9
+    if hx and hy:
+        body = f'x{fmt_seg_num(dx, True)},y{fmt_seg_num(dy, True)}'
+    elif hx:
+        body = f'x{fmt_seg_num(dx, True)}'
+    elif hy:
+        body = f'y{fmt_seg_num(dy, True)}'
+    else:
+        body = '停'
+    return f'{body}({d})'
+
+
+def move_segments_brief(segs, total_dur=None):
+    """时间轴与动作列表的分段移动可读摘要：隐藏冗长小数，显示段数、总时长与各段位移/时长。"""
+    n = len(segs)
+    tot = fmt_seg_num(total_dur if is_num(total_dur) else move_segments_dur(segs))
+    parts = [_seg_item_brief(s) for s in segs[:3]]
+    chain = '→'.join(parts) + ('→…' if n > 3 else '')
+    if n == 2 and all(abs(v) < .01 for v in move_segments_total(segs)):
+        x, y = segs[0]['dx'], segs[0]['dy']
+        if x == 0 or y == 0:
+            direction = ('右' if x > 0 else '左') if x else ('下' if y > 0 else '上')
+            if x or y:
+                return f'{direction}移 {fmt_seg_num(abs(x or y))} → 回位 · {tot} ms'
+    return f'移动 {n}段 {tot}ms · {chain}'
+
+
+def move_segments_tip(segs, total_dur=None):
+    """分段移动的多行提示：列出每一段的相对位移、时长与缓动（隐藏冗长小数）。"""
+    tot = fmt_seg_num(total_dur if is_num(total_dur) else move_segments_dur(segs))
+    lines = [f'分段移动（{len(segs)} 段 · 共 {tot}ms）']
+    for i, s in enumerate(segs):
+        if not is_obj(s):
+            continue
+        dx = fmt_seg_num(s.get('dx', 0), signed=True)
+        dy = fmt_seg_num(s.get('dy', 0), signed=True)
+        d = fmt_seg_num(s.get('dur', 0))
+        c = CURVE_LABEL.get(s.get('curve'), fmt_val(s.get('curve')))
+        lines.append(f'第 {i + 1} 段：Δx {dx}, Δy {dy} · {d}ms · {c}')
+    tdx, tdy = move_segments_total(segs)
+    lines.append(f'净位移：Δx {fmt_seg_num(tdx, True)}, Δy {fmt_seg_num(tdy, True)}')
+    return '\n'.join(lines)
+
+
 def intro_camera_from(a):
     """持续镜头（跨页）的起点 {cx, cy, zoom}；不是持续镜头＝None（同正式网页的 introCameraFrom）。"""
     q = a.get('p') if is_obj(a) and a.get('target') == 'camera' and a.get('type') == 'camera' and is_obj(a.get('p')) else None
@@ -426,11 +717,42 @@ def intro_camera_from(a):
     return f if is_obj(f) else None
 
 
+def apply_portrait_groups(S, record):
+    """Rebinding a plane appends it to its group. Expression updates do not."""
+    bindings = record.get('originalPortraitGroups')
+    if not isinstance(bindings, list):
+        return
+    groups = S.setdefault('portraitGroups', {})
+    for pair in bindings:
+        if not isinstance(pair, list) or len(pair) != 2:
+            continue
+        key, group = pair
+        if isinstance(key, str) and key in S['actors'] and is_int(group):
+            groups.pop(key, None)
+            groups[key] = group
+
+
+def native_cover(color):
+    return {'color': {'white': '#fff', 'black': '#000'}.get(color, color), 'a': 1}
+
+
+def clear_after_fade(S):
+    """Clear the outgoing stage only once its colour cover is opaque."""
+    S.update(bg=None, bgPlane=None, fill=None, blur=0, cg=None, cg_keep=None, cgx={'x': 0, 'y': 0, 's': 100},
+             cam={'cx': 640, 'cy': 360, 'zoom': 100}, introCam=None,
+             actorFx=None, particle=None, sway={},
+             stageFx={k: v for k, v in S.get('stageFx', {}).items() if v.get('persistent')})
+    for actor in S['actors'].values():
+        actor.update(vis=False, alpha=0)
+
+
 def opening_camera(sc):
     """场景开头的取景：第一拍有持续镜头时从它的起点开始（同正式网页 initialState），否则 640, 360 · 100%。"""
     b0 = sc['beats'][0] if isinstance(sc.get('beats'), list) and sc['beats'] and is_obj(sc['beats'][0]) else None
     f = next((intro_camera_from(a) for a in b0.get('actions') or [] if intro_camera_from(a)), None) if b0 else None
-    return {'cx': f['cx'], 'cy': f['cy'], 'zoom': f['zoom']} if f else {'cx': 640, 'cy': 360, 'zoom': 100}
+    if f:
+        return {'cx': f['cx'], 'cy': f['cy'], 'zoom': f['zoom']}
+    return dict(sc.get('setup', {}).get('originalCamera', {'cx': 640, 'cy': 360, 'zoom': 100}))
 
 
 def intro_cam_at(ic, at, hold=None):
@@ -446,10 +768,14 @@ def intro_cam_at(ic, at, hold=None):
     return {'cx': f['cx'] + (to['cx'] - f['cx']) * u, 'cy': f['cy'] + (to['cy'] - f['cy']) * u, 'zoom': z}, p >= 1
 
 
-def intro_cam_ends(b):
-    """这一拍开始时，前面还在走的持续镜头是否收到作者终点（同后端：进入台词 / 影片 / 选项 / ED，或换背景，就结束引言段的镜头）。"""
-    return b.get('kind') not in INTRO_SEGMENT_KINDS or any(
-        is_obj(a) and a.get('target') == 'stage' and a.get('type') == 'bg' for a in b.get('actions') or [])
+def intro_cam_ends(b, ic=None):
+    """这一拍开始时，前面还在走的持续镜头是否收到作者终点（同后端：进入台词 / 影片 / 选项 / ED，或换背景，就结束引言段的镜头）。
+    例外：原作导入的跨页长镜头（originalLongCamera，原作点击推进不终止这段移动）经过普通台词拍继续，不变成等待；
+    选项 / 影片 / ED 与换背景照旧结束。"""
+    bg = any(is_obj(a) and a.get('target') == 'stage' and a.get('type') == 'bg' for a in b.get('actions') or [])
+    if ic is not None and b.get('kind') == 'line' and not bg and ic['a'].get('originalLongCamera') is not None:
+        return False
+    return b.get('kind') not in INTRO_SEGMENT_KINDS or bg
 
 
 def intro_cam_end(ic):
@@ -567,17 +893,228 @@ def anchor_plan(acts):
         elif ty in ('scale', 'depth', 'move'):
             r = out.setdefault(t, {'mv': None, 'sd': False, 'fin': {}})
             if ty == 'move':
-                r['mv'] = a
+                if 'originalMotion' in a and move_segments(a):
+                    r['gesture'] = a
+                else:
+                    r['mv'] = a
             else:
                 r['sd'] = True
+                if ty == 'depth' and 'originalActorMotion' in a:
+                    r['nativeDepth'] = True
                 r['fin'].update({'sx': a['p']['sx'], 'sy': a['p']['sy']} if ty == 'scale' else {'z': a['p']['z']})
+    for r in out.values():
+        if 'gesture' in r and not r.get('nativeDepth'):
+            r['mv'] = r.pop('gesture')
     return {t: r for t, r in out.items() if r['sd'] and t not in skip}
 
 
+TRANSIENT_EFFECTS = {'speed': 350, 'impact': 290, 'shake': 400, 'eyecatch': 4400}
+
+
+def release_stage_planes(stage_fx, span):
+    """Apply a native shared-plane release to the live stage effects, in place.
+
+    Same pure rule as the importer's opening inheritance: hit layers go, the rest of a
+    mixed illustration (and its previous/outgoing/exit bindings) and its timing stay.
+    """
+    from fvp_studio.original_hoshi import release_planes
+    planes = range(span[0], span[1] + 1)
+    for key, fx in list(stage_fx.items()):
+        kept = release_planes(fx, planes)
+        if kept is None:
+            del stage_fx[key]
+        elif kept is not fx:
+            stage_fx[key] = kept
+STAGE_EFFECTS = {'speed': ['line_a', 'line_b', 'line_c'],
+                 'impact': [f'mag_ef100_{i}' for i in range(1, 9)], 'shake': [],
+                 'halo': ['EF_e08_B'], 'stars': ['BG063_020_parts1', 'BG063_020_parts2']}
+
+
+SHAKE_DIR = ('水平', '垂直', '右下 ↔ 左上', '左下 ↔ 右上')
+
+
+def _fx_seg_ok(seg):
+    """[key, at, ms, start, end] with an optional sixth native motion type on a move or
+    scale: 2 ease-in, 3 ease-out (five elements keep the stage's old ease-out)."""
+    return (isinstance(seg, list) and len(seg) in (5, 6) and seg[0] in ('alpha', 'x', 'y', 'scale')
+            and is_int(seg[1]) and seg[1] >= 0 and is_int(seg[2]) and seg[2] > 0
+            and (seg[3] is None or is_int(seg[3])) and is_int(seg[4])
+            and (len(seg) == 5 or seg[0] != 'alpha' and is_int(seg[5]) and seg[5] in (2, 3)))
+
+
+def stage_fx_ok(q, origin):
+    if not is_obj(q) or not is_obj(origin) or not is_str(q.get('effect')):
+        return False
+    if q['effect'] == 'shake' and any(k in q for k in ('cycles', 'stepMs', 'axis', 'intensity', 'decay')):
+        if not (all(is_int(q.get(k)) for k in ('axis', 'intensity', 'cycles', 'stepMs'))
+                and q['axis'] in range(4) and q['intensity'] in range(4)
+                and 1 <= q['cycles'] <= 100 and 1 <= q['stepMs'] <= 500 and type(q.get('decay')) == bool):
+            return False
+    names = STAGE_EFFECTS.get(q['effect'])
+    if q['effect'] == 'eyecatch':
+        names = q.get('images')
+        if (q.get('op') != 'start' or not isinstance(names, list) or len(names) not in (2, 3, 4)
+                or not all(is_str(n) and re.fullmatch(r'eyecatch_[a-z0-9_]+', n, re.I) for n in names[1:])
+                or not is_str(names[0]) or not re.fullmatch(r'eyecatch_[a-z0-9_]+|BG[0-9]+_[0-9]+', names[0], re.I)
+                or not is_obj(origin.get('images'))
+                or not all(is_int(q.get(k)) and q[k] > 0 for k in ('inMs', 'outMs', 'titleMs'))
+                or not is_num(q.get('rise')) or (q.get('zoomMs') and not (
+                    is_int(q['zoomMs']) and q['zoomMs'] > 0 and is_num(q.get('zoomFrom'))))):
+            return False
+        if len(names) == 4 and not (is_int(q.get('bgMs')) and q['bgMs'] > 0
+                and all(is_num(q.get(k)) for k in ('bgFrom', 'bgTo', 'lineRise'))
+                and all(is_num(q.get(k, 0)) for k in ('panFrom', 'panTo'))):
+            return False
+        if not all(is_obj(origin['images'].get(n)) and all(
+                is_int(origin['images'][n].get(k)) and origin['images'][n][k] > 0
+                for k in ('width', 'height')) for n in names):
+            return False
+    if q['effect'] in ('lightPlane', 'illustration'):
+        if q.get('op') == 'stop' and 'planes' in q:
+            # Native shared-plane release: cuts whatever sits on the range when it plays.
+            span = q['planes']
+            return (q['effect'] == 'illustration' and set(q) == {'effect', 'op', 'planes'}
+                    and isinstance(span, list) and len(span) == 2 and all(is_int(v) for v in span)
+                    and 0 <= span[0] <= span[1])
+        if q.get('op') == 'stop':
+            exits = q.get('exit', [])
+            ends = q.get('threadExit', [])
+            if not (isinstance(ends, list) and all(
+                    is_obj(e) and is_int(e.get('plane')) and is_int(e.get('at')) and e['at'] >= 0
+                    and is_int(e.get('threadBody')) and isinstance(e.get('keep'), list)
+                    and all(k in ('alpha', 'x', 'y', 'scale') for k in e['keep']) for e in ends)):
+                return False
+            return (q.get('endScale', 1000) in (100, 1000, 1200)
+                    and isinstance(exits, list) and (not exits or is_int(q.get('exitMs')) and q['exitMs'] > 0)
+                    and all(is_obj(x) and is_int(x.get('plane')) and x.get('loop') == []
+                            and isinstance(x.get('intro'), list) and all(_fx_seg_ok(seg) for seg in x['intro'])
+                            for x in exits))
+        names = q.get('images')
+        if not isinstance(names, list) or not names or not all(is_str(n) for n in names):
+            return False
+        if q['effect'] == 'lightPlane':
+            if not (len(names) == 1 and re.fullmatch(r'EF_[a-zA-Z0-9_]+', names[0])
+                    and is_int(q.get('alpha')) and 0 <= q['alpha'] <= 255
+                    and all(type(q.get(k)) is bool for k in ('pulse', 'additive'))
+                    and all(is_int(q.get(k)) and q[k] > 0 for k in ('zoom', 'halfMs'))):
+                return False
+        else:
+            layers = q.get('layers')
+            if 'pivot' in q and not (isinstance(q['pivot'], list) and len(q['pivot']) == 2
+                                      and all(is_num(v) for v in q['pivot'])):
+                return False
+            if not (isinstance(layers, list) and len(layers) == len(names)
+                    and is_int(q.get('introMs')) and q['introMs'] >= 0
+                    and is_num(q.get('stageScale', 1)) and q.get('stageScale', 1) > 0):
+                return False
+            for layer, name in zip(layers, names):
+                if not (is_obj(layer) and layer.get('name') == name and re.fullmatch(r'(sd_|cut_|ITEM_)[a-zA-Z0-9_]+', name)
+                        and is_int(layer.get('alpha')) and 0 <= layer['alpha'] <= 255
+                        and type(layer.get('additive')) is bool):
+                    return False
+            outgoing = q.get('outgoing', [])
+            if not isinstance(outgoing, list) or any(not is_obj(x) or not is_int(x.get('plane')) for x in outgoing):
+                return False
+            if 'wipe' in q and not (is_str(q['wipe']) and MASK_ID_RE.fullmatch(q['wipe'])
+                                    and q['wipe'] in origin.get('images', {})):
+                return False
+            for layer in layers + outgoing:
+                for key in ('intro', 'loop'):
+                    if not isinstance(layer.get(key), list) or not all(_fx_seg_ok(seg) for seg in layer[key]):
+                        return False
+                if layer['loop'] and not (is_int(layer.get('period')) and layer['period'] > 0
+                                          and is_int(layer.get('delay')) and layer['delay'] >= 0):
+                    return False
+                if 'loopEnd' in layer and not (layer['loop'] and is_int(layer['loopEnd']) and layer['loopEnd'] >= 0
+                                               and isinstance(layer.get('loopKeep'), list)
+                                               and all(k in ('alpha', 'x', 'y', 'scale') for k in layer['loopKeep'])):
+                    return False
+                if 'carry' in layer and not (layer['carry'] is True and layer['loop']):
+                    return False
+                if 'pivot' in layer and not (isinstance(layer['pivot'], list) and len(layer['pivot']) == 2
+                                             and all(is_num(v) for v in layer['pivot'])):
+                    return False
+    if origin.get('sourceId') == 'hoshi':
+        if q['effect'] == 'framelessText':
+            names = []
+        elif q['effect'] == 'vignette':
+            names = ['EF_e18_1']
+        elif q['effect'] == 'screenLight':
+            names = ['EF_e17_1']
+        elif q['effect'] == 'halo' and q.get('op') == 'start' and q.get('persistent'):
+            names = q.get('images')
+            if (names not in (['EF_e08'], ['EF_e08_B'], ['EF_e08_C'])
+                    or q.get('halfMs') != 2000 or q.get('zoom') != 1100
+                    or q.get('alpha') != (150 if names == ['EF_e08_C'] else 255)
+                    or q.get('fadeMs', 0) not in (0, 500) or type(q.get('pulse')) is not bool
+                    or q.get('additive') is not True):
+                return False
+    if origin.get('sourceId') == 'sakura' and q['effect'] in ('halo', 'screenLight'):
+        if q.get('op') == 'stop':
+            return True
+        names = q.get('images')
+        if not isinstance(names, list) or len(names) != 1 or not is_str(names[0]):
+            return False
+        pattern = r'EF_e08(?:_[B-KM-O])?' if q['effect'] == 'halo' else r'EF_e17_1'
+        if not re.fullmatch(pattern, names[0]) or not is_int(q.get('alpha')) or not 0 <= q['alpha'] <= 255:
+            return False
+        if any(type(q.get(k, False)) is not bool for k in ('pulse', 'additive')):
+            return False
+    if names is None or q.get('op') not in ('start', 'stop'):
+        return False
+    if q['op'] == 'stop':
+        return True
+    catalog = origin.get('images')
+    return (q.get('images') == names and is_obj(catalog)
+            and all(is_obj(catalog.get(n)) and all(is_int(catalog[n].get(k)) for k in
+                    ('width', 'height', 'offset_x', 'offset_y')) for n in names))
+
+
+# Step duration and final fade for the two four-layer sparkle sequences.
+FLASH_TIMING = {22: (235, 235), 23: (170, 300)}
+
+
+def bg_plane_ok(plane):
+    return (is_obj(plane) and all(is_int(plane.get(k)) for k in
+            ('x', 'y', 'z', 'rotation', 'scale', 'pivotX', 'pivotY'))
+            and plane['z'] > 0 and plane['scale'] > 0)
+
+
+def actor_fx_ok(q, origin):
+    if not is_obj(q):
+        return False
+    if q.get('op') == 'stop':
+        return True
+    images = q.get('images')
+    catalog = origin.get('images', {})
+    if q.get('preset') in (22, 23) and origin.get('sourceId') == 'sakura':
+        return (q.get('op') == 'start' and isinstance(q.get('loop'), bool)
+                and any(images == [f'bu_effect22_{size}_{i}' for i in range(1, 5)] for size in 'LNU')
+                and is_obj(catalog) and all(name in catalog for name in images)
+                and all(is_int(q.get(k, 0)) for k in ('offsetX', 'offsetY')))
+    return (q.get('op') == 'start' and q.get('preset') in (4, 6)
+            and isinstance(images, list) and len(images) == (2 if q['preset'] == 6 else 1)
+            and is_obj(catalog) and all(is_str(name) and name in catalog for name in images))
+
+
 def act_dur(b, a):
-    """动作实际占用的时间（节拍长度的估算用）：原作时长的点头按开始时选的两程（450 / 500 ms），其他按 dur。"""
+    """动作实际占用的时间（节拍长度的估算用）：原作时长的点头按开始时选的两程（450 / 500 ms），分段移动按各段之和，其他按 dur。"""
     if a.get('type') == 'nod' and is_obj(a.get('p')) and a['p'].get('timing') == 'original':
         return sum(nod_legs(b, a))
+    if a.get('type') == 'move':
+        segs = move_segments(a)
+        if segs is not None:
+            return move_segments_dur(segs)
+    # Sakura train: nil arguments select the original default, not a cut.
+    # 0x60795 initializes body fade to 355-30 ms, 0x6996D defaults Parts to 150 ms.
+    if not a.get('dur') and a.get('target') == 'a1' and a.get('type') in ('swap', 'expr'):
+        for call in b.get('originalCalls', ()):
+            if call.get('event_kind') != 'portrait_show' or call.get('literal_arguments') != [None] * 10:
+                continue
+            if (a['type'], call.get('target')) == ('swap', 0x1DCA9):
+                return 325
+            if (a['type'], call.get('target')) == ('expr', 0x1DC5F):
+                return 150
     return a.get('dur') or 0
 
 
@@ -604,20 +1141,20 @@ def var_val_ok(ty, v):
 
 
 def gx_archive_ok(s):
-    return is_str(s) and re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}', s) is not None and '..' not in s
+    return is_str(s) and _GX_ARCH_RE.fullmatch(s) is not None and '..' not in s
 
 
 def gx_res_ok(s):
-    return is_str(s) and 0 < len(s) <= 200 and not re.search(r'[\\/\x00-\x1f\x7f]', s)
+    return is_str(s) and 0 < len(s) <= 200 and _GX_RES_BAD_RE.search(s) is None
 
 
 def au_res_ok(s):
-    return is_str(s) and 0 < len(s) <= 200 and not re.search(r'[\\/:\x00-\x1f\x7f]', s)
+    return is_str(s) and 0 < len(s) <= 200 and _AU_RES_BAD_RE.search(s) is None
 
 
 def au_name_ok(s):
-    return (is_str(s) and bool(s.strip()) and len(s) <= 200 and not re.search(r'[\\/\x00-\x1f\x7f]', s)
-            and not re.match(r'[a-z][a-z0-9+.-]*:', s, re.I))
+    return (is_str(s) and bool(s.strip()) and len(s) <= 200 and _GX_RES_BAD_RE.search(s) is None
+            and _AU_SCHEME_RE.match(s) is None)
 
 
 def au_vol_ok(v):
@@ -657,13 +1194,13 @@ def au_def_problem(d):
         return '声音大小 size 必须是正整数'
     if _g(d, 'format') not in AU_FORMATS:
         return f'声音格式「{trunc(fmt_val(_g(d, "format")), 12)}」无效（ogg / wav / mp3 / flac）'
-    if not (is_str(_g(d, 'mime')) and re.fullmatch(r'audio/[a-z0-9.+-]{1,40}', d['mime'], re.I)):
+    if not (is_str(_g(d, 'mime')) and _AU_MIME_RE.fullmatch(d['mime'])):
         return '声音 mime 无效'
     return ''
 
 
 def mv_res_ok(r):
-    return (is_str(r) and 0 < len(r) <= 256 and not re.search(r'[\\:\x00-\x1f\x7f]', r) and not r.startswith('/')
+    return (is_str(r) and 0 < len(r) <= 256 and _MV_RES_BAD_RE.search(r) is None and not r.startswith('/')
             and all(x and x not in ('.', '..') for x in r.split('/')))
 
 
@@ -706,8 +1243,17 @@ def is_track_choice(b):
 
 
 # ---------------------------------------------------------------- 载入检查（checkProjectDoc 的移植）
-def check_project_doc(doc, err0, warn):
+def check_project_doc(doc, err0, warn, _meta=None):
     count = [0]
+    fast_json = [True]
+    mutated = [False]
+    before_mutate = _meta.get('before_mutate') if _meta is not None else None
+
+    def _will_mutate():
+        if not mutated[0]:
+            mutated[0] = True
+            if before_mutate is not None:
+                before_mutate(fast_json[0])
 
     def err(path, msg):
         count[0] += 1
@@ -732,24 +1278,133 @@ def check_project_doc(doc, err0, warn):
     if not is_obj(p):
         err('project', '缺少 project 对象')
         return None
+    original = p.get('originalHcb')
+    if 'originalRecast' in p and (not original or not is_obj(p['originalRecast'])):
+        err('project.originalRecast', '立绘替换需要有效的原作选段和角色对应表')
+        return None
+    if original is not None and not (
+            is_obj(original) and is_str(original.get('path')) and original['path']
+            and is_int(original.get('first')) and is_int(original.get('last'))
+            and original['first'] <= original['last']):
+        err('project.originalHcb', '原作脚本路径或选段范围无效')
+        return None
 
-    def scan(v, path, depth):
+    def _fmt_path(parts):
+        out = 'project'
+        for seg in parts:
+            out += f'[{seg}]' if type(seg) is int else f'.{seg}'
+        return out
+
+    isfinite = math.isfinite
+    data_url_match = _DATA_URL_RE.match
+
+    def scan(v, parts, depth):
         if depth > 40:
-            err(path, '嵌套层级过深')
+            err(_fmt_path(parts), '嵌套层级过深')
             return
-        if is_str(v):
-            if _DATA_URL_RE.match(v):
-                err(path, '不支持在工程文件中嵌入图像或二进制数据（data: URL）；素材只按 ID 引用')
+        tv = type(v)
+        if tv is str:
+            if ':' in v and data_url_match(v):
+                err(_fmt_path(parts), '不支持在工程文件中嵌入图像或二进制数据（data: URL）；素材只按 ID 引用')
             elif len(v) * 2 > FILE_MAX_STR and _u16len(v) > FILE_MAX_STR:
-                err(path, f'文字过长（{_u16len(v)} 字符，上限 {FILE_MAX_STR}）')
-        elif isinstance(v, list):
+                err(_fmt_path(parts), f'文字过长（{_u16len(v)} 字符，上限 {FILE_MAX_STR}）')
+        elif tv is list:
+            nd = depth + 1
             for i, x in enumerate(v):
-                scan(x, f'{path}[{i}]', depth + 1)
-        elif is_obj(v):
-            for k in js_keys(v):
-                scan(v[k], f'{path}.{k}', depth + 1)
+                tx = type(x)
+                if tx is str:
+                    if nd > 40:
+                        parts.append(i)
+                        err(_fmt_path(parts), '嵌套层级过深')
+                        parts.pop()
+                    elif ':' in x and data_url_match(x):
+                        parts.append(i)
+                        err(_fmt_path(parts), '不支持在工程文件中嵌入图像或二进制数据（data: URL）；素材只按 ID 引用')
+                        parts.pop()
+                    elif len(x) * 2 > FILE_MAX_STR and _u16len(x) > FILE_MAX_STR:
+                        parts.append(i)
+                        err(_fmt_path(parts), f'文字过长（{_u16len(x)} 字符，上限 {FILE_MAX_STR}）')
+                        parts.pop()
+                elif tx is dict or tx is list:
+                    parts.append(i)
+                    scan(x, parts, nd)
+                    parts.pop()
+                elif tx is int or tx is bool or x is None:
+                    if nd > 40:
+                        parts.append(i)
+                        err(_fmt_path(parts), '嵌套层级过深')
+                        parts.pop()
+                elif tx is float:
+                    if fast_json[0] and (not isfinite(x) or str(x) != _js_num(x)):
+                        fast_json[0] = False
+                    if nd > 40:
+                        parts.append(i)
+                        err(_fmt_path(parts), '嵌套层级过深')
+                        parts.pop()
+                else:
+                    fast_json[0] = False
+                    if nd > 40:
+                        parts.append(i)
+                        err(_fmt_path(parts), '嵌套层级过深')
+                        parts.pop()
+        elif tv is dict:
+            nd = depth + 1
+            keys = None
+            for k in v:
+                if type(k) is not str:
+                    fast_json[0] = False
+                elif k and '0' <= k[0] <= '9':
+                    fast_json[0] = False
+                    if keys is None:
+                        keys = js_keys(v)
+            if keys is not None:
+                items = [(k, v[k]) for k in keys]
+            else:
+                items = v.items()
+            for k, val in items:
+                tx = type(val)
+                if tx is str:
+                    if nd > 40:
+                        parts.append(k)
+                        err(_fmt_path(parts), '嵌套层级过深')
+                        parts.pop()
+                    elif ':' in val and data_url_match(val):
+                        parts.append(k)
+                        err(_fmt_path(parts), '不支持在工程文件中嵌入图像或二进制数据（data: URL）；素材只按 ID 引用')
+                        parts.pop()
+                    elif len(val) * 2 > FILE_MAX_STR and _u16len(val) > FILE_MAX_STR:
+                        parts.append(k)
+                        err(_fmt_path(parts), f'文字过长（{_u16len(val)} 字符，上限 {FILE_MAX_STR}）')
+                        parts.pop()
+                elif tx is dict or tx is list:
+                    parts.append(k)
+                    scan(val, parts, nd)
+                    parts.pop()
+                elif tx is int or tx is bool or val is None:
+                    if nd > 40:
+                        parts.append(k)
+                        err(_fmt_path(parts), '嵌套层级过深')
+                        parts.pop()
+                elif tx is float:
+                    if fast_json[0] and (not isfinite(val) or str(val) != _js_num(val)):
+                        fast_json[0] = False
+                    if nd > 40:
+                        parts.append(k)
+                        err(_fmt_path(parts), '嵌套层级过深')
+                        parts.pop()
+                else:
+                    fast_json[0] = False
+                    if nd > 40:
+                        parts.append(k)
+                        err(_fmt_path(parts), '嵌套层级过深')
+                        parts.pop()
+        elif tv is float:
+            if fast_json[0] and (not isfinite(v) or str(v) != _js_num(v)):
+                fast_json[0] = False
+        elif tv is not int and tv is not bool and v is not None:
+            fast_json[0] = False
 
-    scan(p, 'project', 0)
+    scan(p, [], 0)
     title = _g(p, 'title')
     if not is_str(title) or not title.strip():
         err('project.title', '缺少工程标题')
@@ -1093,7 +1748,8 @@ def check_project_doc(doc, err0, warn):
         dur, curve = _g(a, 'dur'), _g(a, 'curve')
         if not is_num(dur) or dur < 0:
             err(t + '.dur', '时长必须是 ≥0 的数值')
-        if not num_eq(curve, 2) and not num_eq(curve, 3):
+        if not num_eq(curve, 2) and not num_eq(curve, 3) and not (
+                original and a.get('originalCgFrame') is not None and a.get('type') == 'cgxf' and num_eq(curve, 4)):
             err(t + '.curve', '节奏 curve 只能是 2 或 3')
         q = _g(a, 'p')
         if not is_obj(q):
@@ -1101,6 +1757,10 @@ def check_project_doc(doc, err0, warn):
             return
         target, typ = _g(a, 'target'), _g(a, 'type')
         if target == 'audio':
+            if 'resourceFadeMs' in a and not (
+                    original and typ == 'se' and q.get('op') == 'stop' and is_obj(a['resourceFadeMs'])
+                    and all(is_int(ms) and 0 <= ms <= AU_DUR_MAX for ms in a['resourceFadeMs'].values())):
+                err(t, '分素材淡出时间无效')
             if typ not in ('bgm', 'se'):
                 err(t + '.type', f'声音的动作类型只能是 bgm / se，不能是「{show(typ)}」')
                 return
@@ -1128,8 +1788,9 @@ def check_project_doc(doc, err0, warn):
                 err(t + '.p.fadeInMs', f'新曲淡入 fadeInMs 必须是 0～{AU_DUR_MAX} 的整数 ms')
             elif fi and fim and not au_plays(q):
                 err(t + '.p.fadeInMs', '只有播放 / 重新播放音乐可以设新曲淡入')
-            if not is_int(dur) or dur < 0 or dur > AU_DUR_MAX:
-                err(t + '.dur', f'声音的切换 / 停止时间必须是 0～{AU_DUR_MAX} 的整数 ms')
+            audio_max = ORIGINAL_AUDIO_MAX if original and 'originalAudioFade' in a else AU_DUR_MAX
+            if not is_int(dur) or dur < 0 or dur > audio_max:
+                err(t + '.dur', f'声音的切换 / 停止时间必须是 0～{audio_max} 的整数 ms')
             elif op == 'keep' and not num_eq(dur, 0):
                 err(t + '.dur', '保持音乐不发指令，dur 必须是 0')
             if not num_eq(curve, 3):
@@ -1168,6 +1829,8 @@ def check_project_doc(doc, err0, warn):
             return
         if target == 'stage':
             if typ == 'bg':
+                if 'originalBgPlane' in q and not bg_plane_ok(q['originalBgPlane']):
+                    err(t + '.p.originalBgPlane', '原作背景取景参数无效')
                 if not bg_ref(_g(q, 'bg')):
                     err(t + '.p.bg', f'背景「{show(_g(q, "bg"))}」不存在或不是背景（参照断开）')
             elif typ == 'bgblur':
@@ -1182,6 +1845,10 @@ def check_project_doc(doc, err0, warn):
             elif typ == 'cgexit':
                 if _g(q, 'color') not in ('white', 'black'):
                     err(t + '.p.color', 'CG 退场颜色只能是 white / black')
+            elif typ == 'stageFx':
+                if not stage_fx_ok(q, original) or ('originalShake' in a and
+                        (q.get('effect') != 'shake' or dur != 4*q.get('cycles', 0)*q.get('stepMs', 0))):
+                    err(t, '原作画面特效与图像不匹配')
             elif typ == 'particle':           # 第二十六阶段：形状同后端 gui_particle.event_values（targetId→target_id）
                 if len(q) != len(PT_P_KEYS) or any(not has(q, f) for f in PT_P_KEYS):
                     err(t + '.p', '粒子动作的参数只能是 op / preset / targetId')
@@ -1204,17 +1871,66 @@ def check_project_doc(doc, err0, warn):
         if not is_str(target) or target not in keys:
             err(t + '.target', f'动作对象「{show(target)}」不是本场景的角色（参照断开）')
             return
+        if typ == 'tint' and original:
+            if not (is_int(a.get('originalActorColor')) and dur == 0 and
+                    all(is_int(q.get(k)) and 0 <= q[k] <= 200 for k in 'rgb')):
+                err(t, '原作立绘调色须是 0～200 的整数百分比')
+            return
+        if typ == 'actorFx' and original:
+            if not actor_fx_ok(q, original):
+                err(t, '原作角色特效与图像不匹配')
+            return
         if typ not in ACTOR_TYPES:
             err(t + '.type', f'角色不支持动作类型「{show(typ)}」')
             return
         if typ in ('enter', 'exit'):
+            if 'nativeBaseHeight' in a and not (original and typ == 'enter' and is_num(a['nativeBaseHeight'])
+                                                and 0 < a['nativeBaseHeight'] <= 30000):
+                err(t, '原作入场尺寸无效')
+            if 'nativeSlide' in a and not (original and is_num(a['nativeSlide']) and a['nativeSlide'] >= 0):
+                err(t, '原作立绘滑动距离无效')
+            if 'nativeOffset' in a and not (original and isinstance(a['nativeOffset'], dict)
+                                            and set(a['nativeOffset']) == {'x', 'y', 'z'}
+                                            and all(is_num(v) for v in a['nativeOffset'].values())):
+                err(t, '原作立绘位移无效')
+            if 'nativeMode' in a and not (original and is_int(a['nativeMode']) and a['nativeMode'] in (1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15)):
+                err(t, '原作入退场方式无效')
             if not has(ENTER_LABEL, _g(q, 'preset')):
                 err(t + '.p.preset', f'未知的方式「{show(_g(q, "preset"))}」')
         elif typ == 'move':
-            num('x')
-            y = _g(q, 'y')
-            if y is not None and not is_num(y):
-                err(t + '.p.y', '参数 y 必须是数值或 null（保持高度）')
+            x, y, segs = _g(q, 'x'), _g(q, 'y'), _g(q, 'segments')
+            if segs is not MISSING or (x is None and y is None):
+                if x is not None or y is not None:
+                    err(t + '.p', '分段移动（segments）的 x 和 y 必须都为 null')
+                if not isinstance(segs, list) or not segs:
+                    err(t + '.p.segments', '分段移动的 segments 必须是非空数组')
+                else:
+                    seg_dur_ok, seg_total = True, 0.0
+                    for si, s in enumerate(segs):
+                        st = f'{t}.p.segments[{si}]'
+                        if not is_obj(s):
+                            err(st, '分段项必须是对象')
+                            seg_dur_ok = False
+                            continue
+                        if not is_num(_g(s, 'dx')):
+                            err(st + '.dx', '分段位移 dx 必须是数值')
+                        if not is_num(_g(s, 'dy')):
+                            err(st + '.dy', '分段位移 dy 必须是数值')
+                        sd = _g(s, 'dur')
+                        if not is_num(sd) or sd < 0:
+                            err(st + '.dur', '分段时长 dur 必须是 ≥0 的数值')
+                            seg_dur_ok = False
+                        else:
+                            seg_total += float(sd)
+                        sc_c = _g(s, 'curve')
+                        if not num_eq(sc_c, 2) and not num_eq(sc_c, 3):
+                            err(st + '.curve', '分段缓动 curve 只能是 2 或 3')
+                    if seg_dur_ok and is_num(dur) and abs(float(dur) - seg_total) > 1e-6:
+                        err(t + '.dur', f'分段移动的外层时长 dur 必须等于各段时长之和（{fmt_seg_num(seg_total)}）')
+            else:
+                num('x')
+                if y is not None and not is_num(y):
+                    err(t + '.p.y', '参数 y 必须是数值或 null（保持高度）')
         elif typ == 'fade':
             num('alpha')
         elif typ == 'scale':
@@ -1300,6 +2016,35 @@ def check_project_doc(doc, err0, warn):
                     err(at + '.setup.bg', f'背景「{show(_g(setup, "bg"))}」不存在或不是背景（参照断开）')
                 if _g(setup, 'cg') is not None and not cg_ref(_g(setup, 'cg')):
                     err(at + '.setup.cg', f'CG「{show(_g(setup, "cg"))}」不存在或不是 CG（参照断开）')
+            if is_obj(setup) and 'originalCgView' in setup:
+                frame = setup['originalCgView']
+                if not (original and is_obj(frame) and all(is_num(frame.get(k)) for k in ('x', 'y', 's'))
+                        and 10 <= frame['s'] <= 1000):
+                    err(at + '.setup.originalCgView', '选段起始 CG 构图无效')
+            if is_obj(setup) and 'originalBgPlane' in setup and not bg_plane_ok(setup['originalBgPlane']):
+                err(at + '.setup.originalBgPlane', '选段起始背景取景参数无效')
+            if is_obj(setup) and 'originalCamera' in setup:
+                camera = setup['originalCamera']
+                if not (original and is_obj(camera) and all(is_num(camera.get(k)) for k in ('cx', 'cy', 'zoom'))
+                        and camera['zoom'] > 0):
+                    err(at + '.setup.originalCamera', '选段起始镜头无效')
+            if is_obj(setup) and 'stageFx' in setup:
+                effects = setup['stageFx']
+                if not is_obj(effects) or not all(stage_fx_ok(q, original) and q['op'] == 'start'
+                                                  and k == q['effect'] for k, q in effects.items()):
+                    err(at + '.setup.stageFx', '开场画面特效无效')
+            if is_obj(setup) and 'originalFill' in setup and not re.fullmatch(r'#[0-9a-fA-F]{6}', str(setup['originalFill'])):
+                err(at + '.setup.originalFill', '原作底色无效')
+            if is_obj(setup) and 'originalTints' in setup:
+                tints = setup['originalTints']
+                if not (is_obj(tints) and all(isinstance(v, list) and len(v) == 3 and
+                        all(is_int(c) and 0 <= c <= 200 for c in v) for v in tints.values())):
+                    err(at + '.setup.originalTints', '开场立绘调色无效')
+            if is_obj(setup) and 'actorFx' in setup:
+                fx = setup['actorFx']
+                if not (is_obj(original) and is_obj(fx) and is_str(fx.get('target'))
+                        and actor_fx_ok(fx.get('p'), original) and fx['p']['op'] == 'start'):
+                    err(at + '.setup.actorFx', '开场角色特效无效')
             keys = {}
             actors = _g(sc, 'actors')
             if not isinstance(actors, list):
@@ -1337,10 +2082,12 @@ def check_project_doc(doc, err0, warn):
                     if not is_obj(ov) or any(f not in SRC_FIELDS or not is_num(ov[f]) for f in ov):
                         err(t + '.ov', '手动尺寸 ov 只能包含数值 bottomY / height / depth')
                     if _g(a, 'displayEvidence') is MISSING:
+                        _will_mutate()
                         a['displayEvidence'] = None
                     elif a['displayEvidence'] is not None and not is_obj(a['displayEvidence']):
                         err(t + '.displayEvidence', '原作显示尺寸证据必须是 null 或对象')
                     if _g(a, 'nativeSize') is MISSING:
+                        _will_mutate()
                         a['nativeSize'] = None
                     elif a['nativeSize'] is not None and not (is_obj(a['nativeSize']) and _g(a['nativeSize'], 'contract') == NATIVE_SIZE_CONTRACT):
                         err(t + '.nativeSize', f'原生尺寸证据必须是 null 或 contract 为 {NATIVE_SIZE_CONTRACT} 的对象')
@@ -1351,6 +2098,12 @@ def check_project_doc(doc, err0, warn):
                         if (_g(n, 'source') != _g(x, 'source') or _g(n, 'body') != _g(x, 'body')
                                 or _g(n, 'body_sha256') != _g(x, 'sha256') or not num_eq(_g(n, 'height'), _g(x['native'], 'height'))):
                             err(t + '.nativeSize', f'原生尺寸证据引用与身体「{abody}」的来源 / 指纹 / 高度不一致')
+            mask = sc.get('hiddenPortrait')
+            if mask is not None and not (
+                    is_obj(mask) and is_str(mask.get('actor')) and mask['actor'] in keys
+                    and type(mask.get('first')) is int and type(mask.get('last')) is int
+                    and 1 <= mask['first'] <= mask['last'] and original):
+                err(at + '.hiddenPortrait', '原作隐藏区间或目标角色无效')
             beats = _g(sc, 'beats')
             pub_ids = [b.get('id') if is_obj(b) else None for b in beats] if isinstance(beats, list) else []
 
@@ -1366,6 +2119,23 @@ def check_project_doc(doc, err0, warn):
                 else:
                     beat_ids.add(bid)
                 kind = _g(b, 'kind')
+                for key in ('originalAsyncFade', 'originalHoldMs'):
+                    if key in b and (not is_int(b[key]) or not 1 <= b[key] <= 60000):
+                        err(t + '.' + key, '原作转场时长须为 1～60000 的整数毫秒')
+                if 'originalMaskCover' in b and b['originalMaskCover'] not in ('black', 'white', '#c80000'):
+                    err(t + '.originalMaskCover', '原作遮罩底色无效')
+                if original and 'originalLine' in b:
+                    calls = b.get('originalCalls')
+                    inherited = b.get('originalInherited', [])
+                    retained = b.get('originalUnmapped')
+                    if not (is_int(b['originalLine']) and isinstance(calls, list) and isinstance(inherited, list)
+                            and all(is_obj(c) and type(c.get('offset')) is int
+                                    and type(c.get('target')) is int and isinstance(c.get('literal_arguments'), list)
+                                    for c in calls + inherited)
+                            and isinstance(retained, list) and all(type(i) is int for i in retained)
+                            and set(retained).issubset(c['offset'] for c in calls)):
+                        err(t, '原作调用记录无效，请从来源重新导入')
+                        return
                 if not has(BEAT_KIND, kind):
                     err(t + '.kind', f'未知的节拍类型「{show(kind)}」')
                     return
@@ -1388,13 +2158,23 @@ def check_project_doc(doc, err0, warn):
                                 err(t + '.voice.volume', '配音音量必须是 0～100 的整数')
                 elif _g(b, 'voice') is not MISSING:
                     err(t + '.voice', '只有台词节拍可以设置配音')
+                elif kind == 'wait':
+                    wd = _g(b, 'dur')
+                    if 'originalWait' in b and (not is_int(wd) or not 1 <= wd <= 60000):
+                        err(t + '.dur', '原作等待时长必须是 1～60000 的整数 ms')
+                    elif wd is not MISSING and (not is_num(wd) or wd < 0):
+                        err(t + '.dur', '等待时长必须是 ≥0 的数值')
                 elif kind == 'transition':
                     if not has(TRANS_LABEL, _g(b, 'method')):
                         err(t + '.method', f'未知的转场方式「{show(_g(b, "method"))}」')
                     if not is_num(_g(b, 'dur')) or b['dur'] < 0:
                         err(t + '.dur', '转场时长必须是 ≥0 的数值')
-                    elif _g(b, 'method') == 'mask' and (not is_int(b['dur']) or b['dur'] < TX_MIN or b['dur'] > TX_MAX):
-                        err(t + '.dur', f'原作遮罩的时长必须是 {TX_MIN}～{TX_MAX} 的整数毫秒')
+                    elif _g(b, 'method') == 'mask':
+                        limit = 60000 if original and b.get('originalPrelude') else TX_MAX
+                        if not is_int(b['dur']) or not TX_MIN <= b['dur'] <= limit:
+                            err(t + '.dur', f'原作遮罩的时长必须是 {TX_MIN}～{limit} 的整数毫秒')
+                    elif _g(b, 'method') == 'color_out' and not re.fullmatch(r'#[0-9a-fA-F]{6}', str(b.get('originalCoverColor'))):
+                        err(t + '.originalCoverColor', '原作转场颜色无效')
                     if _g(b, 'method') == 'mask' and not full(MASK_ID_RE, _g(b, 'mask')):
                         err(t + '.mask', '原作遮罩的 mask 必须是输出目标目录里的遮罩 ID（dissNN），不保存路径或编号地址')
                 elif kind == 'choice':
@@ -1599,9 +2379,12 @@ def check_project_doc(doc, err0, warn):
         err('project.nextSerial', 'nextSerial 必须是正整数')
     elif ns <= max_serial:
         warn('project.nextSerial', f'nextSerial {_js_num(ns)} 不大于已有的最大场景编号 {max_serial}：载入时改为 {max_serial + 1}，避免新建场景时 ID 重复')
+        _will_mutate()
         p['nextSerial'] = max_serial + 1
     cg_test = _g(p, 'cgTestSceneId')
     if nullish(cg_test):
+        if cg_test is MISSING:
+            _will_mutate()
         p['cgTestSceneId'] = None
     elif not is_str(cg_test) or S is None or cg_test not in S:
         err('project.cgTestSceneId', f'测试场景入口指向的「{show(cg_test)}」不存在（参照断开）')
@@ -1615,9 +2398,20 @@ def check_project_doc(doc, err0, warn):
                     scenes[sid] = S[sid]
     out = {'title': p.get('title'), 'source': p.get('source'), 'nextSerial': p.get('nextSerial'),
            'cgTestSceneId': p.get('cgTestSceneId'), 'cast': cast, 'chapters': chapters, 'scenes': scenes}
-    for k in ('externalSources', 'externalGraphics', 'variables', 'audioAssets'):
+    for k in ('externalSources', 'externalGraphics', 'variables', 'audioAssets', 'originalHcb', 'originalRecast'):
         if k in p:
             out[k] = p[k]
+    if _meta is not None:
+        _meta['fast_json'] = fast_json[0]
+        _meta['mutated'] = mutated[0]
+        _meta['same_as_raw'] = (
+            not mutated[0]
+            and len(out) == len(p)
+            and all(a == b for a, b in zip(out, p))
+            and is_obj(S)
+            and len(scenes) == len(S)
+            and all(a == b for a, b in zip(scenes, S))
+        )
     return out
 
 
@@ -1686,17 +2480,57 @@ def parse_project_text(text):
     except (ValueError, RecursionError) as e:
         err('', f'不是有效的 JSON：{e}')
         return R
-    raw_hash = fnv1a(js_stringify(doc['project'])) if is_obj(doc) and doc.get('project') else ''
-    data = check_project_doc(doc, err, lambda path, msg: R.warnings.append(Issue(path, msg)))
+    ch = doc.get('contentHash') if is_obj(doc) else None
+    raw_holder = [None]
+
+    def _stringify_with_hint(obj, fast_ok):
+        if fast_ok:
+            return _escape_surrogates(json.dumps(obj, ensure_ascii=False, separators=(',', ':')))
+        return _js_stringify_slow(obj)
+
+    def _capture_raw(fast_ok):
+        if is_str(ch) and doc.get('project') and raw_holder[0] is None:
+            raw_holder[0] = _stringify_with_hint(doc['project'], fast_ok)
+
+    meta = {'before_mutate': _capture_raw}
+    data = check_project_doc(doc, err, lambda path, msg: R.warnings.append(Issue(path, msg)), _meta=meta)
     if data is None or R.errors or R.more:
         return R
+    fast_ok = bool(meta.get('fast_json'))
+    raw_str = raw_holder[0]
+    raw_hash = None
+    if is_str(ch) and doc.get('project'):
+        if raw_str is None:
+            raw_str = _stringify_with_hint(doc['project'], fast_ok)
+        raw_hash = fnv1a(raw_str)
+    if (data.get('originalHcb') or {}).get('sourceId') == 'sakura':
+        # Early imports stored the two equal legs as a fixed pixel amplitude.
+        for scene in data['scenes'].values():
+            actors = {a['key']: a['char'] for a in scene['actors']}
+            for beat in scene['beats']:
+                calls = [c for c in beat.get('originalCalls', ()) if c['target'] == 0x822AD]
+                for action in beat['actions']:
+                    if action['type'] != 'nod' or len(calls) != 1:
+                        continue
+                    q, args = action['p'], calls[0]['literal_arguments']
+                    if (q.get('unit') != 'pixels' or q.get('timing') != 'fixed' or not args
+                            or actors.get(action['target']) != f'native-actor-{args[0]}'):
+                        continue
+                    legs = [dict(dx=0, dy=dy, dur=action['dur']//2, curve=action['curve'])
+                            for dy in (q['amp'], -q['amp'])]
+                    action.update(type='move', p=dict(x=None, y=None, segments=legs),
+                                  originalMotion=calls[0]['offset'], curve=3)
+                    meta.update(same_as_raw=False, mutated=True)
     R.ok = True
     R.data = data
     R.doc = doc
-    R.hash = fnv1a(js_stringify(data))
+    if raw_str is not None and meta.get('same_as_raw'):
+        R.hash = raw_hash
+    else:
+        normalized = _stringify_with_hint(data, fast_ok) if not meta.get('mutated') else js_stringify(data)
+        R.hash = raw_hash if normalized == raw_str else fnv1a(normalized)
     R.meta = {'savedAt': doc['savedAt'] if is_str(doc.get('savedAt')) else ''}
-    ch = doc.get('contentHash')
-    if is_str(ch) and ch != 'fnv1a32:' + raw_hash:
+    if is_str(ch) and ch != 'fnv1a32:' + (raw_hash or ''):
         R.warnings.append(Issue('contentHash', '文件记录的内容指纹与实际内容不一致（文件可能被手动修改过）。内容已通过全部检查，可以载入'))
     return R
 
@@ -1780,7 +2614,7 @@ def fmt_ms(ms):
 
 def tx_ch_name(c):
     t = str(c.get('title', '')).strip()
-    m = re.match(r'(?:第\s*[0-9０-９一二三四五六七八九十百千零〇两]+\s*[章节話话幕回部卷]|(?:chapter|ch\.?)\s*[0-9]+)', t, re.I)
+    m = _TX_CH_RE.match(t)
     return trunc(m.group(0) if m else (t.split()[0] if t.split() else t), 8)
 
 
@@ -1809,7 +2643,8 @@ class Project:
         self.external_graphics = data.get('externalGraphics') or {}
         self.variables = data.get('variables') or {}
         self.audio_assets = data.get('audioAssets') or {}
-        self.name, self.path, self.hash = name, path, content_hash
+        self.name, self.path = name, path
+        self.hash = content_hash
         self.warnings = list(warnings)
         self.saved_at = saved_at
         self.file_sha256 = file_sha256
@@ -1847,7 +2682,7 @@ class Project:
     @classmethod
     def from_result(cls, R):
         # 用整份文档（顶层的 generator / notice / 未知字段与 project 里的未知字段都保留），不用只含已知字段的 R.data
-        doc = copy.deepcopy(R.doc)
+        doc = _clone_json(R.doc)
         return cls(doc['project'], name=R.name, path=R.path, content_hash=R.hash, warnings=R.warnings,
                    saved_at=R.meta.get('savedAt', ''), file_sha256=R.file_sha256, doc=doc)
 
@@ -1879,11 +2714,16 @@ class Project:
         if sp == 'narration':
             return '旁白'
         if sp == 'you':
-            return '洋'
+            return '大雅' if self.data.get('originalHcb', {}).get('sourceId') == 'sakura' else '洋'
         if sp == 'unknown':
             return '？？？'
         c = self.char(sp)
         return c['name'] if c else str(sp)
+
+    def line_speaker(self, b):
+        if b['speaker'] == 'unknown' and b.get('originalSpeakerName'):
+            return b['originalSpeakerName']
+        return self.speaker_name(b['speaker'])
 
     def speaker_color(self, sp):
         if sp == 'narration':
@@ -2114,9 +2954,10 @@ class Project:
                 B.menu_at = t + cs['menu_at']
                 dur = cs['total']
             elif kind == 'transition':
-                dur = max(b.get('dur') or 0, max_a, 100)
+                dur = max((b.get('dur') or 0) + b.get('originalHoldMs', 0), max_a, 1 if b.get('originalPrelude') else 100)
             else:
-                dur = max(max_a, 300)
+                wait_dur = b.get('dur') if kind == 'wait' and is_num(b.get('dur')) and b['dur'] > 0 else 0
+                dur = max(wait_dur, max_a) if wait_dur else max(max_a, 1 if b.get('originalCameraSync') else 300)
             B.i, B.start, B.dur, B.end, B.max_a = i, t, dur, t + dur, max_a
             B.click = None if click is None else t + click
             t += dur
@@ -2182,7 +3023,8 @@ class Project:
         return {'x': g['l'] + w / 2, 'y': g['t'] + h}
 
     def initial_state(self, sc):
-        S = {'bg': sc['setup'].get('bg'), 'blur': 0, 'cg': sc['setup'].get('cg'), 'cgx': {'x': 0, 'y': 0, 's': 100},
+        S = {'bg': sc['setup'].get('bg'), 'blur': 0, 'cg': sc['setup'].get('cg'),
+             'cgx': dict(sc['setup'].get('originalCgView', {'x': 0, 'y': 0, 's': 100})),
              'cg_keep': None, 'cover': {'color': '#000', 'a': 0}, 'cam': opening_camera(sc),
              'actors': {}, 'sway': {}, 'text': None, 'particle': None}     # 粒子：每个场景从「关」开始
         for a in sc['actors']:
@@ -2190,6 +3032,18 @@ class Project:
             S['actors'][a['key']] = {'vis': bool(a['atStart']), 'x': b['x'], 'y': b['bottomY'], 'h': b['height'],
                                      'z': b['depth'], 'alpha': 255 if a['atStart'] else 0, 'sx': 100, 'sy': 100,
                                      'r': 0, 'expr': a['expr'], 'body': a['body'], 'src_h': None, 'og': None}
+        apply_portrait_groups(S, sc['setup'])
+        for key, tint in sc['setup'].get('originalTints', {}).items():
+            if key in S['actors']:
+                S['actors'][key]['tint'] = tuple(tint)
+        S['fill'] = sc['setup'].get('originalFill')
+        S['bgPlane'] = sc['setup'].get('originalBgPlane')
+        cover = 'white' if sc['setup'].get('originalWhite') else sc['setup'].get('originalCover')
+        if cover:
+            S['cover'] = native_cover(cover)
+        S['stageFx'] = dict(sc['setup'].get('stageFx', {}))
+        if sc['setup'].get('actorFx'):
+            S['actorFx'] = sc['setup']['actorFx']
         return S
 
     def _apply_action(self, S, F, a, sc):
@@ -2205,6 +3059,17 @@ class Project:
         if t == 'stage':
             if typ == 'bg':
                 S['bg'], S['blur'] = q['bg'], 0
+                S['bgPlane'] = q.get('originalBgPlane')
+                S.pop('fill', None)
+                S['stageFx'].pop('stars', None)
+            elif typ == 'stageFx':
+                if q['op'] == 'start':
+                    if q['effect'] not in TRANSIENT_EFFECTS:
+                        S['stageFx'][q['effect']] = q
+                elif 'planes' in q:
+                    release_stage_planes(S['stageFx'], q['planes'])
+                else:
+                    S['stageFx'].pop(q['effect'], None)
             elif typ == 'bgblur':
                 S['blur'] = clamp(q['amount'], 0, 100)
             elif typ == 'cg':
@@ -2224,7 +3089,14 @@ class Project:
             return
         act = self.actor(sc, t)
         base = self.base_of(act) if act else {'x': A['x'], 'bottomY': A['y'], 'height': A['h'], 'depth': A['z']}
-        if typ == 'enter':
+        if typ == 'tint':
+            A['tint'] = tuple(q[k] for k in 'rgb')
+            return
+        if typ in ('enter', 'swap'):
+            A.pop('tint', None)
+        if typ == 'actorFx':
+            S['actorFx'] = {'target': t, 'p': q} if q['op'] == 'start' else None
+        elif typ == 'enter':
             # 再入场：原点回到此刻身体的底边中点（og 不带到再入场）
             A.update(vis=True, y=base['bottomY'], h=A['src_h'] if A['src_h'] and act else base['height'],
                      z=base['depth'], sx=100, sy=100, r=0, x=base['x'], alpha=255, og=None)
@@ -2237,9 +3109,15 @@ class Project:
                 A['alpha'] = 0
             A['vis'] = False
         elif typ == 'move':
-            A['x'] = q['x']
-            if q.get('y') is not None:
-                A['y'] = q['y']
+            segs = move_segments(a)
+            if segs is not None:
+                dx, dy = move_segments_total(segs)
+                A['x'] += dx
+                A['y'] += dy
+            else:
+                A['x'] = q['x']
+                if q.get('y') is not None:
+                    A['y'] = q['y']
         elif typ == 'fade':
             A['alpha'] = q['alpha']
         elif typ == 'scale':
@@ -2281,7 +3159,22 @@ class Project:
                 else:
                     A['src_h'] = None
 
+    @staticmethod
+    def apply_native_entry(S, a):
+        # 同拍换装先执行完，再使用原作这一拍的身高和底边中点。
+        if a['type'] == 'enter' and 'nativeBaseHeight' in a:
+            A = S['actors'][a['target']]
+            A.update(h=a['nativeBaseHeight'], src_h=a['nativeBaseHeight'], og=None)
+
     def _apply_beat(self, S, b, sc):
+        apply_portrait_groups(S, b)
+        if S.get('actorFx') and not S['actorFx']['p']['loop']:
+            S['actorFx'] = None
+        if b.get('originalFill'):
+            clear_after_fade(S)
+            S.update(fill=b['originalFill'], cover={'color': '#000', 'a': 0})
+        elif 'clearStage' in b.get('stageSetup', ()):
+            S.update(bg=None, cg=None, actorFx=None, particle=None)
         for k in list(S['sway']):
             w = S['sway'][k]
             if w['stop'] == b['id']:
@@ -2293,11 +3186,15 @@ class Project:
         acts = b['actions']
         if not F['cg'] and any(a['target'] == 'stage' and a['type'] == 'cg' for a in acts):
             S['cgx'] = {'x': 0, 'y': 0, 's': 100}
+        if b.get('originalAsyncFade'):
+            S['cover'] = {'color': '#000', 'a': 0}
         if b['kind'] == 'transition':
             m = b.get('method')
-            if m in ('black_out', 'white_out'):
+            if b.get('originalMaskCover') or m == 'color_out':
+                S['cover'] = native_cover(b.get('originalMaskCover') or b['originalCoverColor'])
+            elif m in ('black_out', 'white_out'):
                 S['cover'] = {'color': '#fff' if m.startswith('white') else '#000', 'a': 1}
-            elif m == 'reveal':
+            elif m == 'reveal' or (m == 'mask' and self.data.get('originalHcb')):
                 S['cover'] = {'color': F['cover']['color'], 'a': 0}
             elif m in ('black_return', 'white_return'):
                 S['cover'] = {'color': '#fff' if m.startswith('white') else '#000', 'a': 0}
@@ -2339,15 +3236,28 @@ class Project:
             A, FA = S['actors'].get(t), F['actors'].get(t)
             if A and FA:
                 mv = r['mv']
-                mv = (mv['p']['x'], mv['p']['y'] if mv['p'].get('y') is not None else FA['y']) if mv else None
+                if mv:
+                    segs = move_segments(mv)
+                    if segs is not None:
+                        dx, dy = move_segments_total(segs)
+                        mv = (FA['x'] + dx, FA['y'] + dy)
+                    else:
+                        mv = (mv['p']['x'], mv['p']['y'] if mv['p'].get('y') is not None else FA['y'])
                 A['x'], A['y'] = anchor_at(FA, A, mv, 1.0, (A['sx'], A['sy'], A['z']), self.cam_d())
+                if 'gesture' in r:
+                    dx, dy = move_segments_total(move_segments(r['gesture']))
+                    A['x'] += dx
+                    A['y'] += dy
         for a in acts:
+            self.apply_native_entry(S, a)
             if a['type'] == 'sway' and is_obj(a.get('p')) and a['target'] in S['actors']:
                 ax = 'y' if a['p'].get('axis') == 'y' else 'r'
                 S['sway'][a['target']] = {'ax': ax, 'base': F['actors'][a['target']][ax], 'p': a['p'],
                                           'stop': a['p'].get('stopBeat'), 'from': b['id']}
             elif a['target'] == 'stage' and a['type'] == 'cg' and cg_tx(b, a)[1] == 'action':
                 self._tx_cover(S, F, cg_tx(b, a)[0])     # 遮盖 / 揭开的 CG 转场：结束时的遮盖状态
+        if b.get('originalClearAfter'):
+            clear_after_fade(S)
         if not S['cg']:
             S['cgx'] = {'x': 0, 'y': 0, 's': 100}
 
@@ -2360,6 +3270,17 @@ class Project:
         elif ty == 'reveal':
             S['cover'] = {'color': F['cover']['color'], 'a': 0}
 
+    @staticmethod
+    def apply_portrait_mask(sc, beat, state):
+        # 只处理输出帧。下一拍仍按原作的表情、换装、位置与退场记录演算。
+        mask = sc.get('hiddenPortrait')
+        line = beat.get('originalLine')
+        if mask and line and mask['first'] <= line <= mask['last']:
+            actor = state['actors'].get(mask['actor'])
+            if actor:
+                actor['vis'] = False
+                actor['alpha'] = 0
+
     def stage_state(self, sc, picks, beat_id=None):
         """选中节拍结束时的舞台状态（beat_id 为 None＝开场布置）。只用于布局参考。"""
         S = self.initial_state(sc)
@@ -2367,7 +3288,7 @@ class Project:
             return S
         ic = None                                     # 还在走的持续镜头：按时间轴取这一拍结束时的取景（不是镜头的终点）
         for B in self.timing(sc, picks).beats:
-            if ic is not None and intro_cam_ends(B.b):
+            if ic is not None and intro_cam_ends(B.b, ic):
                 S['cam'], ic = intro_cam_end(ic), None
             self._apply_beat(S, B.b, sc)
             ca = next((a for a in B.b['actions'] if is_obj(a) and a.get('target') == 'camera'), None)
@@ -2380,6 +3301,11 @@ class Project:
                     ic = None
             if B.b['id'] == beat_id:
                 S['text'] = self._beat_text(B.b, picks)
+                for act in B.b['actions']:
+                    if act['type'] == 'stageFx' and act['p']['effect'] == 'eyecatch':
+                        q = act['p']
+                        S['stageFx']['eyecatch'] = dict(q, ms=q['inMs'] + q['titleMs'], duration=act['dur'])
+                self.apply_portrait_mask(sc, B.b, S)
                 return S
         return S
 
@@ -2494,7 +3420,7 @@ class Project:
     # ---- 文字摘要
     def beat_kind_label(self, b):
         if b['kind'] == 'line':
-            return '台词 · ' + self.speaker_name(b['speaker'])
+            return '台词 · ' + self.line_speaker(b)
         if b['kind'] == 'transition':
             return TRANS_LABEL.get(b.get('method'), '转场')
         return BEAT_KIND.get(b['kind'], b['kind'])
@@ -2502,7 +3428,7 @@ class Project:
     def beat_brief(self, b):
         k = b['kind']
         if k == 'line':
-            return f'{self.speaker_name(b["speaker"])}：{b["text"]}'
+            return f'{self.line_speaker(b)}：{b["text"]}'
         if k == 'choice':
             return f'◇ 选项：{b.get("prompt", "")}'
         if k == 'intro':
@@ -2517,45 +3443,83 @@ class Project:
         if k == 'ed':
             img = b.get('image')
             return f'图片字幕 ED：{self.asset(img)["res"] if img and self.asset(img) else "还没选图片"}'
+        if is_num(b.get('dur')) and b['dur'] > 0:
+            suffix = f'（{len(b["actions"])} 个动作）' if b['actions'] else ''
+            return f'等待 {fmt_val(b["dur"])} ms{suffix}'
         return f'等待动作完成（{len(b["actions"])} 个动作）'
 
-    def action_brief(self, sc, a):
+    def action_brief(self, sc, a, beat=None):
         t, ty, q = a['target'], a['type'], a['p']
         d = a.get('dur', 0)
         if t == 'audio':
             s = AU_OP.get(q.get('op'), q.get('op'))
             if au_plays(q):
                 d0 = self.audio_assets.get(q.get('asset'), {})
-                s += ' ' + d0.get('name', str(q.get('asset')))
+                s += (' 环境声 ' if d0.get('archive') == 'se_env.bin' else ' ') + d0.get('name', str(q.get('asset')))
             if q.get('loop'):
                 s += ' · 循环'
             if q.get('fadeInMs'):
                 s += f' · 淡入 {q["fadeInMs"]}ms'
+            if q.get('op') == 'stop':
+                if a.get('stopArchive') == 'se_env.bin':
+                    s += '环境声'
+                return (s + ' ' + a.get('stopResource', '')).rstrip() + f' · {fmt_val(d)}ms'
             return s + f' · 音量 {fmt_val(q.get("volume"))}'
         if t == 'camera':
-            return f'镜头 {fmt_val(q.get("zoom"))}% · ({fmt_val(q.get("cx"))}, {fmt_val(q.get("cy"))}) · {fmt_val(d)}ms'
+            display = fmt_seg_num if self.data.get('originalHcb') else fmt_val
+            return f'镜头 {display(q.get("zoom"))}% · ({display(q.get("cx"))}, {display(q.get("cy"))}) · {fmt_val(d)}ms'
         if t == 'cgview':
-            return f'CG 构图 {fmt_val(q.get("s"))}% · ({fmt_val(q.get("x"))}, {fmt_val(q.get("y"))})' + self.cg_tx_brief(sc, a)
+            return f'CG 构图 {fmt_val(q.get("s"))}% · ({fmt_val(q.get("x"))}, {fmt_val(q.get("y"))})' + self.cg_tx_brief(sc, a, beat)
         if t == 'stage':
             if ty == 'bg':
                 a0 = self.asset(q.get('bg'))
                 return f'背景 {a0["res"] if a0 else q.get("bg")} · {fmt_val(d)}ms'
             if ty == 'cg':
                 a0 = self.asset(q.get('cg'))
-                return f'CG {a0["res"] if a0 else q.get("cg")}' + (self.cg_tx_brief(sc, a) or f' · {fmt_val(d)}ms')
+                return f'CG {a0["res"] if a0 else q.get("cg")}' + (self.cg_tx_brief(sc, a, beat) or f' · {fmt_val(d)}ms')
             if ty == 'bgblur':
                 return f'背景模糊 {fmt_val(q.get("amount"))}'
             if ty == 'cgexit':
-                tb = self.cg_tx_brief(sc, a)
+                tb = self.cg_tx_brief(sc, a, beat)
                 return f'CG 退场{tb}' if tb else f'CG 退场（{"白" if q.get("color") == "white" else "黑"}）{fmt_val(d)}ms'
+            if ty == 'stageFx':
+                if q['effect'] == 'eyecatch':
+                    return f"幕间动画 · {fmt_val(d)}ms"
+                if q['effect'] == 'shake' and 'axis' in q:
+                    return f"震动 · {SHAKE_DIR[q['axis']]} × {q['cycles']} · {fmt_val(d)}ms"
+                if q['effect'] == 'illustration':
+                    if 'planes' in q:
+                        return f"共用图层清理 · 平面 {q['planes'][0]}–{q['planes'][1]}"
+                    return '插图 · 退场' if q['op'] == 'stop' else f"插图 · {len(q['layers'])} 层"
+                if q['effect'] == 'framelessText':
+                    return '隐藏台词框' if q['op'] == 'start' else '恢复台词框'
+                name = {'halo': '光晕', 'screenLight': '光影叠层', 'lightPlane': '环境光影', 'vignette': '暗角',
+                        'stars': '星光闪烁', 'speed': '速度线',
+                        'impact': '打击闪光', 'shake': '整屏震动'}[q['effect']]
+                return name + (' · 停止' if q['op'] == 'stop' else '')
             if ty == 'particle':
                 return f'粒子 · 开始 #{fmt_val(q.get("preset"))}' if q.get('op') == 'start' else '粒子 · 停止'
+        if ty == 'tint':
+            return '调色 ' + '/'.join(str(q[k]) for k in 'rgb') + '%'
+        if ty == 'actorFx':
+            if q.get('preset') in FLASH_TIMING:
+                label = '快速闪光' if q['preset'] == 23 else '角色闪光'
+                return label + (' · 循环' if q['loop'] else '')
+            return '停止特效' if q['op'] == 'stop' else ('气泡闪动' if q['preset'] == 6 else '惊叹闪光')
         lab = TYPE_LABEL.get(ty, ty)
+        if ty in ('enter', 'exit') and a.get('nativeMode') and q.get('preset') == 'fade':
+            side = {1:'右侧', 2:'左侧', 3:'下方', 4:'上方', 5:'右下', 6:'左下',
+                    7:'右上', 8:'左上', 10:'后方', 11:'前方', 12:'下后方',
+                    13:'下前方', 14:'左后方', 15:'左前方'}.get(a['nativeMode'], '')
+            return ('气泡' if a.get('bubbleSide') else '') + side + lab + f' · {fmt_val(d)}ms'
         if ty == 'enter':
             return f'{lab} · {ENTER_LABEL.get(q.get("preset"), q.get("preset"))} {fmt_val(d)}ms'
         if ty == 'exit':
             return f'{lab} · {EXIT_LABEL.get(q.get("preset"), q.get("preset"))} {fmt_val(d)}ms'
         if ty == 'move':
+            segs = move_segments(a)
+            if segs is not None:
+                return move_segments_brief(segs, d)
             return f'{lab} → x {fmt_val(q.get("x"))}' + ('' if q.get('y') is None else f', y {fmt_val(q.get("y"))}')
         if ty == 'fade':
             return f'{lab} → {fmt_val(q.get("alpha"))}'
@@ -2574,16 +3538,19 @@ class Project:
             ax = 'y' if q.get('axis') == 'y' else 'r'
             return f'{SWAY_LABEL[ax]} {fmt_val(q.get("amp"))}{SWAY_AX[ax]["unit"]}'
         if ty == 'nod':
+            if a.get('originalPreset') == 1:
+                return f'受击回弹 · {fmt_val(d)}ms'
             u, tm, _legacy = nod_mode(q)
             return (f'{lab} {fmt_val(q.get("amp"))} {"脚本单位" if u == "script" else "像素"} · '
                     + ('原作时长' if tm == 'original' else f'{fmt_val(d)}ms'))
         return lab
 
-    def cg_tx_brief(self, sc, a):
+    def cg_tx_brief(self, sc, a, b=None):
         """CG 动作上的转场（时间轴色块与动作列表）：' · 遮罩 diss08 · 800ms' / ' · 由转场节拍负责' / ' · 与 CG 加载共用转场'；
         没有指定＝''（沿用原来的 CG 渐显）。"""
         q = a.get('p') if is_obj(a.get('p')) else {}
-        _x, b = self.find_action(sc, a['id']) if is_str(a.get('id')) else (None, None)
+        if b is None and is_str(a.get('id')):
+            _, b = self.find_action(sc, a['id'])
         t = q.get('transition')
         if t is not None:
             why = cg_tx_problem(t)
@@ -2601,16 +3568,34 @@ class Project:
         notes = []
         if not sc['beats']:
             notes.append('这个场景还没有节拍（空场景）')
-        for b in self.all_beats(sc):
+            return notes
+        seen = set()
+        entries = []
+        beat_ids = set()
+
+        def walk(arr, prefix, d):
+            for i, b in enumerate(arr):
+                if not is_obj(b) or id(b) in seen:
+                    continue
+                seen.add(id(b))
+                lab = str(i + 1) if prefix is None else f'{prefix} 第 {i + 1} 拍'
+                beat_ids.add(b['id'])
+                entries.append((b, lab))
+                if is_track_choice(b) and d < NEST_WALK:
+                    for k, o in enumerate(b['options']):
+                        walk(o['beats'], f'{lab} · 选项 {k + 1}', d + 1)
+
+        walk(sc['beats'], None, 0)
+        for b, lab in entries:
             for a in b['actions']:
                 if a['type'] == 'sway' and is_obj(a.get('p')):
                     sb = a['p'].get('stopBeat')
                     if not sb:
-                        notes.append(f'节拍 {self.beat_label(sc, b["id"])}：持续运动还没有选停止节拍')
-                    elif not self.beat(sc, sb):
-                        notes.append(f'节拍 {self.beat_label(sc, b["id"])}：持续运动的停止节拍「{sb}」不存在（参照断开）')
+                        notes.append(f'节拍 {lab}：持续运动还没有选停止节拍')
+                    elif sb not in beat_ids:
+                        notes.append(f'节拍 {lab}：持续运动的停止节拍「{sb}」不存在（参照断开）')
             if b['kind'] == 'line' and b['speaker'] not in SPEAKER_FIXED and not self.char(b['speaker']):
-                notes.append(f'节拍 {self.beat_label(sc, b["id"])}：说话人「{b["speaker"]}」不存在')
+                notes.append(f'节拍 {lab}：说话人「{b["speaker"]}」不存在')
         return notes
 
 

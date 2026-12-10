@@ -176,19 +176,34 @@ def doc_errors(data):
     return errs
 
 
+_UNSET = object()
+
+
 # ---------------------------------------------------------------- 编辑会话（历史与未保存状态）
 class EditSession:
     def __init__(self, P):
         self.P = P
         self.revision = 0
         self.undo_stack, self.redo_stack = [], []
-        self._ids = self._collect_ids()
-        self._uidn = self._bump()
-        self._base = {}
+        self._ids = None
+        self._uidn = None
+        self._base = None
+        self._pbase = _UNSET
         self.dirty_scenes = set()
         self.saved_path = ''
         self.refused = ''            # 节拍移动 / 删除在写入时被再次检查拦下的原因（desktop_beat_ops 的 guard）
         self._set_baseline()
+
+    def _ensure_ids(self):
+        if self._ids is None:
+            self._ids = self._collect_ids()
+            self._uidn = self._bump()
+
+    def _ensure_baseline(self):
+        if self._base is None:
+            self._base = {sid: M.js_stringify(sc) for sid, sc in self.P.scenes.items()}
+        if self._pbase is _UNSET:
+            self._pbase = self._proj_key()
 
     def _collect_ids(self):
         P, ids = self.P, set()
@@ -222,6 +237,7 @@ class EditSession:
         return top + 1
 
     def new_id(self, prefix='b'):
+        self._ensure_ids()
         while True:
             cand = prefix + base36(self._uidn)
             self._uidn += 1
@@ -230,8 +246,8 @@ class EditSession:
                 return cand
 
     def _set_baseline(self):
-        self._base = {sid: M.js_stringify(sc) for sid, sc in self.P.scenes.items()}
-        self._pbase = self._proj_key()
+        self._base = None
+        self._pbase = _UNSET
         self.dirty_scenes.clear()
 
     def _proj_key(self):
@@ -239,6 +255,7 @@ class EditSession:
         return M.js_stringify({k: v for k, v in self.P.data.items() if k != 'scenes'})
 
     def _touch_all(self):
+        self._ensure_baseline()
         cur = {sid for sid in set(self._base) | set(self.P.scenes)
                if (M.js_stringify(self.P.scenes[sid]) if sid in self.P.scenes else None) != self._base.get(sid)}
         if self._proj_key() != self._pbase:
@@ -261,6 +278,7 @@ class EditSession:
         guard(改前副本, 改后) → 原因：再按动作检查（所有能走到的分支路线等）查一次，有原因也整次还原。
         失败 / 没有变化时 ID 编号也退回（不留下用过的编号）。"""
         self.refused = ''
+        self._ensure_ids()
         base = doc_errors(self.P.data)
         uid = (self._uidn, set(self._ids))
 
@@ -287,6 +305,8 @@ class EditSession:
             return self._commit_part(label, tuple(keys), fn, sel_before, sel_after, view)
         P = self.P
         self.refused = ''
+        self._ensure_ids()
+        self._ensure_baseline()
         before = copy.deepcopy(P.data)
         uid = (self._uidn, set(self._ids))
         ok = fn(P.data) is not False
@@ -343,6 +363,7 @@ class EditSession:
 
     def _touch_project(self):
         """场景没有动过：场景的未保存标记不变，只重新判断场景以外的部分。"""
+        self._ensure_baseline()
         if self._proj_key() != self._pbase:
             self.dirty_scenes.add(PROJECT_KEY)
         else:
@@ -353,6 +374,8 @@ class EditSession:
         但 fn 只改 keys 这些顶层键：撤销记录只存这些键与顶层顺序（'part'，没有 'project'：不是整份快照），场景标记不重算。"""
         P = self.P
         self.refused = ''
+        self._ensure_ids()
+        self._ensure_baseline()
         before = self._part(keys)
         uid = (self._uidn, set(self._ids))
         ok = fn(P.data) is not False
@@ -381,6 +404,7 @@ class EditSession:
         return bool(self.dirty_scenes)
 
     def _touch(self, sid):
+        self._ensure_baseline()
         if M.js_stringify(self.P.scenes[sid]) == self._base.get(sid):
             self.dirty_scenes.discard(sid)
         else:
@@ -392,6 +416,7 @@ class EditSession:
         sc.update(copy.deepcopy(snap))
 
     def _commit(self, label, sid, fn, sel_before, sel_after):
+        self._ensure_baseline()
         sc = self.P.scenes[sid]
         before = copy.deepcopy(sc)
         if fn(sc) is False:
@@ -546,7 +571,7 @@ class EditSession:
             sc.clear()
             sc.update(checked)
         changed = self._commit('Agent 编辑场景', sid, replace, selection, (None, None))
-        if changed:
+        if changed and self._ids is not None:
             self._ids.update(self._collect_ids())
         return changed
 

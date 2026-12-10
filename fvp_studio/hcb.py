@@ -91,6 +91,25 @@ _OPERAND_FORMATS = {
     0x18: "i8",
 }
 
+# Precompiled single-field readers for parse_bytes, derived from _OPERAND_FORMATS.
+# They decode exactly what _read_operand would; the multi-field "init" format and
+# any truncated operand still go through _read_operand for the same result/errors.
+_SINGLE_OPERANDS = {
+    "u32_target": ("target", "<I"),
+    "u16_syscall": ("id", "<H"),
+    "u16": ("value", "<H"),
+    "i8": ("value", "<b"),
+    "i16": ("value", "<h"),
+    "i32": ("value", "<i"),
+    "f32": ("value", "<f"),
+}
+_OPERAND_READERS = {
+    opcode: (_SINGLE_OPERANDS[fmt][0], struct.Struct(_SINGLE_OPERANDS[fmt][1]).unpack_from,
+             struct.calcsize(_SINGLE_OPERANDS[fmt][1]))
+    for opcode, fmt in _OPERAND_FORMATS.items()
+    if fmt in _SINGLE_OPERANDS and opcode in OPCODE_NAMES
+}
+
 
 class HcbError(ValueError):
     """Raised when an HCB cannot be safely parsed or rebuilt."""
@@ -1395,6 +1414,111 @@ def _read_operand(data: bytes, cursor: int, fmt: str, end: int) -> tuple[dict[st
 def parse_bytes(data: bytes, encoding: str = "sjis", path: Path | None = None) -> HcbDocument:
     """Parse an HCB byte buffer into a loss-aware document."""
 
+    header = _parse_header(data, encoding)
+    sysdesc_offset = header.sysdesc_offset
+    warnings: list[str] = []
+    instructions = _decode_instructions(data, 4, sysdesc_offset, encoding, warnings)
+
+    document = HcbDocument(path, normalize_encoding(encoding), header, instructions, data, warnings)
+    document._parsed_instruction_order = (instructions, len(instructions))
+    # ThreadStart receives a function pointer as push_i32 immediately before the syscall.
+    syscall_names = document.syscall_names
+    for index, item in enumerate(document.instructions[:-1]):
+        following = document.instructions[index + 1]
+        if (
+            item.opcode == 0x0A
+            and following.opcode == 0x03
+            and syscall_names.get(int(following.operands.get("id", -1)), "")
+            == "ThreadStart"
+        ):
+            item.address_role = "thread_start_function_pointer"
+    return document
+
+
+# Instruction kinds for the object-free layout scan; sizes mirror parse_bytes.
+_KIND_PLAIN, _KIND_INIT, _KIND_CALL, _KIND_SYSCALL, _KIND_STRING, _KIND_UNKNOWN = range(6)
+_LAYOUT_SIZES = bytes(
+    1 + _OPERAND_READERS[op][2] if op in _OPERAND_READERS
+    else 3 if op == 0x01 else 0 if op == 0x0E else 1
+    for op in range(256)
+)
+_LAYOUT_KINDS = bytes(
+    _KIND_INIT if op == 0x01 else _KIND_CALL if op == 0x02 else _KIND_SYSCALL if op == 0x03
+    else _KIND_STRING if op == 0x0E else _KIND_PLAIN if op in OPCODE_NAMES else _KIND_UNKNOWN
+    for op in range(256)
+)
+
+
+@dataclass(frozen=True)
+class CodeLayout:
+    """Instruction boundaries of an unmodified HCB, without Instruction objects.
+
+    ``functions`` holds (start, end) byte ranges exactly as init_stack boundaries
+    split parse_bytes' instruction list; ``syscall_sites``/``call_sites`` are the
+    byte offsets of those opcodes and ``unknown_sites`` the one-byte unknown
+    opcodes parse_bytes would warn about. ``decode`` yields the same
+    Instruction objects parse_bytes builds for a range (minus the ThreadStart
+    pointer annotation, which needs the neighbouring instruction).
+    """
+
+    data: bytes
+    encoding: str
+    header: HcbHeader
+    functions: tuple
+    syscall_sites: tuple
+    call_sites: tuple
+    unknown_sites: tuple
+
+    def decode(self, start: int, end: int) -> list[Instruction]:
+        return _decode_instructions(self.data, start, self.header.sysdesc_offset, self.encoding,
+                                    [], stop=end)
+
+    def warnings(self) -> list[str]:
+        return [f"unknown opcode 0x{self.data[pos]:02X} at 0x{pos:X}; retained as one raw byte"
+                for pos in self.unknown_sites]
+
+
+def scan_code_layout(data: bytes, encoding: str = "sjis") -> CodeLayout | None:
+    """Walk the code area once without building instructions.
+
+    Returns None whenever parse_bytes would raise (truncated operand/string), so
+    callers fall back to parse_bytes and get its exact error.
+    """
+
+    header = _parse_header(data, encoding)
+    end = header.sysdesc_offset
+    sizes, kinds = _LAYOUT_SIZES, _LAYOUT_KINDS
+    starts: list[int] = []
+    syscalls: list[int] = []
+    calls: list[int] = []
+    unknown: list[int] = []
+    pos = 4
+    while pos < end:
+        op = data[pos]
+        kind = kinds[op]
+        if kind:
+            if kind == _KIND_STRING:
+                if pos + 1 >= end:
+                    return None
+                pos += 2 + data[pos + 1]
+                continue
+            if kind == _KIND_SYSCALL:
+                syscalls.append(pos)
+            elif kind == _KIND_CALL:
+                calls.append(pos)
+            elif kind == _KIND_INIT:
+                starts.append(pos)
+            else:
+                unknown.append(pos)
+        pos += sizes[op]
+    if pos != end:
+        return None
+    bounds = starts[1:] + [end]
+    return CodeLayout(data, normalize_encoding(encoding), header, tuple(zip(starts, bounds)),
+                      tuple(syscalls), tuple(calls), tuple(unknown))
+
+
+def _parse_header(data: bytes, encoding: str) -> HcbHeader:
     if len(data) < 8:
         raise HcbError("file is too small to be an HCB")
     sysdesc_offset = struct.unpack_from("<I", data, 0)[0]
@@ -1454,14 +1578,30 @@ def parse_bytes(data: bytes, encoding: str = "sjis", path: Path | None = None) -
         title_encoding=title_encoding,
         trailing=trailing,
     )
+    return header
 
+
+def _decode_instructions(data: bytes, pos: int, sysdesc_offset: int, encoding: str,
+                         warnings: list[str], stop: int | None = None) -> list[Instruction]:
+    # Operand bounds are always the code end; ``stop`` only ends a sub-range early
+    # at an instruction boundary already established by a full walk.
+    stop = sysdesc_offset if stop is None else stop
     instructions: list[Instruction] = []
-    warnings: list[str] = []
-    pos = 4
-    while pos < sysdesc_offset:
+    readers = _OPERAND_READERS
+    while pos < stop:
         start = pos
         opcode = data[pos]
         pos += 1
+        reader = readers.get(opcode)
+        if reader is not None and pos + reader[2] <= sysdesc_offset:
+            # Hot path (most instructions): known opcode with one fixed-width operand.
+            key, unpack, size = reader
+            operands = {key: unpack(data, pos)[0]}
+            pos += size
+            instructions.append(
+                Instruction(start, opcode, OPCODE_NAMES[opcode], operands, data[start:pos])
+            )
+            continue
         mnemonic = OPCODE_NAMES.get(opcode)
         if mnemonic is None:
             mnemonic = f"unknown_0x{opcode:02X}"
@@ -1496,21 +1636,7 @@ def parse_bytes(data: bytes, encoding: str = "sjis", path: Path | None = None) -
         if fmt:
             operands, pos = _read_operand(data, pos, fmt, sysdesc_offset)
         instructions.append(Instruction(start, opcode, mnemonic, operands, data[start:pos]))
-
-    document = HcbDocument(path, normalize_encoding(encoding), header, instructions, data, warnings)
-    document._parsed_instruction_order = (instructions, len(instructions))
-    # ThreadStart receives a function pointer as push_i32 immediately before the syscall.
-    syscall_names = document.syscall_names
-    for index, item in enumerate(document.instructions[:-1]):
-        following = document.instructions[index + 1]
-        if (
-            item.opcode == 0x0A
-            and following.opcode == 0x03
-            and syscall_names.get(int(following.operands.get("id", -1)), "")
-            == "ThreadStart"
-        ):
-            item.address_role = "thread_start_function_pointer"
-    return document
+    return instructions
 
 
 def load(path: Path, encoding: str = "sjis") -> HcbDocument:

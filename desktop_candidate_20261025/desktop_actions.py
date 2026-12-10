@@ -34,6 +34,7 @@ from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QDoubleSpinBo
 
 import desktop_cg_nod as CN          # 第十阶段：CG 转场与点头（只在调用时取属性：两个模块互相引用）
 import desktop_model as M
+import desktop_move_segments as MS
 import desktop_playback as PB
 import desktop_target_caps as TC
 from desktop_assets import API_PATH, DEFAULT_PORT, HOST, valid_port
@@ -58,7 +59,7 @@ TILT_UNIT = 20                                  # 工程里的倾斜 R：1° ＝
 ACTOR_ADD = (('enter:fade', '入场 · 淡入'), ('enter:slideL', '入场 · 从左滑入'), ('enter:slideR', '入场 · 从右滑入'),
              ('enter:cut', '入场 · 直接出现'), ('exit:fade', '退场 · 淡出'), ('exit:slideL', '退场 · 向左滑出'),
              ('exit:slideR', '退场 · 向右滑出'), ('exit:cut', '退场 · 直接消失'), ('move', '移动'), ('fade', '透明度'),
-             ('scale', '缩放（演出效果）'), ('depth', '景深'), ('tilt', '倾斜'), ('nod', '点头（一次，自动回位）'), ('expr', '表情'))
+             ('scale', '缩放（演出效果）'), ('depth', '景深'), ('tilt', '倾斜'), ('expr', '表情'))
 CURVES = ((2, '慢起步'), (3, '慢收尾'))
 CAM_ZR_SCHEMA = 'fvp-camera-zoom-range/1'
 CAM_ZMIN, CAM_ZOLD, CAM_CMIN, CAM_CMAX = 80, 150, -32768, 32767
@@ -726,7 +727,7 @@ def plan_edit(P, sc, picks, action_id, edits, caps=None, T=None):
     typ, q, changes = a['type'], a['p'], []
     tgt = a['target']
     unknown = [f for f in edits if f not in {'camera': ('cx', 'cy', 'zoom', 'dur', 'curve', 'from_cx', 'from_cy', 'from_zoom'),
-                                              'move': ('target', 'x', 'y', 'dur', 'curve'),
+                                              'move': ('target', 'x', 'y', 'dur', 'curve', 'segments'),
                                               'expr': ('target', 'expr', 'dur'),
                                               'enter': ('target', 'preset', 'dur', 'curve'),
                                               'exit': ('target', 'preset', 'dur', 'curve'),
@@ -750,19 +751,46 @@ def plan_edit(P, sc, picks, action_id, edits, caps=None, T=None):
         if v != tgt:
             changes.append(('target', v))
             tgt = v
+    seg_move_edit = False
     if typ == 'move':
-        if 'x' in edits:
+        is_seg_before = M.move_segments(a) is not None
+        if 'segments' in edits and edits['segments'] is not None:
+            seg_move_edit = True
+            why, field = MS.plan_move_segments(a, edits['segments'], zero_dur_ok(b, 'move'), changes)
+            if why:
+                return _fail(why, field)
+        elif 'segments' in edits and edits['segments'] is None:
+            if 'segments' in q:
+                changes.append(('-p.segments', None))
+            if 'x' not in edits:
+                return _fail('切回普通移动需要目标 X', 'x')
             v, why = _int_in(edits['x'], *MOVE_X, '目标 X')
             if why:
                 return _fail(why, 'x')
             put('p.x', v, q.get('x'))
-        if 'y' in edits:
-            v = edits['y']
-            if v is not None:
-                v, why = _int_in(v, *MOVE_Y, '目标底边 Y')
+            if 'y' in edits:
+                yv = edits['y']
+                if yv is not None:
+                    yv, why = _int_in(yv, *MOVE_Y, '目标底边 Y')
+                    if why:
+                        return _fail(why, 'y')
+                put('p.y', yv, q.get('y'))
+        elif is_seg_before:
+            if any(f in edits for f in ('x', 'y', 'dur', 'curve')):
+                return _fail('分段移动请通过分段参数修改位移与时长', 'segments')
+        else:
+            if 'x' in edits:
+                v, why = _int_in(edits['x'], *MOVE_X, '目标 X')
                 if why:
-                    return _fail(why, 'y')
-            put('p.y', v, q.get('y'))
+                    return _fail(why, 'x')
+                put('p.x', v, q.get('x'))
+            if 'y' in edits:
+                v = edits['y']
+                if v is not None:
+                    v, why = _int_in(v, *MOVE_Y, '目标底边 Y')
+                    if why:
+                        return _fail(why, 'y')
+                put('p.y', v, q.get('y'))
     elif typ == 'camera':
         R = cam_zoom_range(P, sc, picks, b, caps, T)
         for f, lab, rg in (('cx', '中心 X', CAM_X), ('cy', '中心 Y', CAM_Y)):
@@ -876,7 +904,7 @@ def plan_edit(P, sc, picks, action_id, edits, caps=None, T=None):
             if why:
                 return _fail(why, 'dur')
             put('dur', v, a.get('dur'))
-    elif 'dur' in edits:
+    elif 'dur' in edits and not seg_move_edit:
         v = edits['dur']
         if typ in ('expr', 'swap'):      # 表情 / 换装：直接切换 0，渐变 100～6000 ms（两者范围相同）
             lo, hi = (EXPR_BLEND_MIN, EXPR_BLEND_MAX) if typ == 'expr' else (SWAP_BLEND_MIN, SWAP_BLEND_MAX)
@@ -894,7 +922,7 @@ def plan_edit(P, sc, picks, action_id, edits, caps=None, T=None):
             if why:
                 return _fail(why, 'dur')
         put('dur', v, a.get('dur'))
-    if 'curve' in edits and typ not in PRESENCE_TYPES:
+    if 'curve' in edits and typ not in PRESENCE_TYPES and not seg_move_edit:
         v = edits['curve']
         if typ in ('expr', 'swap') or not (M.num_eq(v, 2) or M.num_eq(v, 3)):
             return _fail('节奏只能是慢起步或慢收尾', 'curve')
@@ -1287,6 +1315,8 @@ def _row(*widgets, stretch=True):
 def _same(v, old):
     if v is None or old is None:
         return v is None and old is None
+    if isinstance(v, (list, dict)) or isinstance(old, (list, dict)):
+        return type(v) is type(old) and M.js_stringify(v) == M.js_stringify(old)
     return M.is_num(old) and M.is_num(v) and v == old if not M.is_str(v) else v == old
 
 
@@ -1308,6 +1338,10 @@ class ActionEditor(QWidget):
         self._orig = {}
         self._w = {}
         self.curve_btns, self.mode_btns, self.curve_row = {}, {}, ()
+        self.move_mode_btns = {}
+        self._move_abs_rows, self._move_seg_rows = (), ()
+        self._move_time_rows = ()
+        self.seg_editor = self.move_start_lab = None
         self.setStyleSheet(EDITOR_QSS)
         self._v = QVBoxLayout(self)
         self._v.setContentsMargins(0, 0, 0, 0)
@@ -1318,7 +1352,7 @@ class ActionEditor(QWidget):
 
     # ---- 构造
     def _grid(self, title, rows):
-        self._v.addWidget(SectionHeader(title))
+        self._v.addWidget(title if isinstance(title, QWidget) else SectionHeader(title))
         g = QGridLayout()
         g.setContentsMargins(14, 0, 0, 4)
         g.setHorizontalSpacing(10)
@@ -1373,14 +1407,25 @@ class ActionEditor(QWidget):
             cb.activated.connect(lambda _i: self._on_target())
             self._w['target'] = cb
             rows.append(('对象', cb))
+        move_abs_idx, move_seg_idx = [], []
         if ty == 'move':
+            self.move_mode_btns, mseg = self._seg((('abs', '普通移动'), ('seg', '分段移动')), self._on_move_mode)
+            rows.append(('移动方式', mseg))
+            move_abs_idx.append(len(rows))
             rows.append(('目标 X', _row(self._num('x', 10))))
             self.keep_y = QCheckBox('保持当前高度')
             self.keep_y.toggled.connect(lambda _on: (self._touch('y'), self._refresh()))
+            move_abs_idx.append(len(rows))
             rows.append(('目标底边 Y', _row(self._num('y', 10), self.keep_y)))
-            A = self.S0['actors'].get(a['target'])
-            if A:
-                rows.append(('', _wrap(f'这一拍开始时：X {js_round(A["x"])} · 底边 Y {js_round(A["y"])}', 'dim')))
+            self.move_start_lab = _wrap('', 'dim')
+            move_abs_idx.append(len(rows))
+            rows.append(('', self.move_start_lab))
+            self.seg_editor = MS.MoveSegmentsEditor()
+            self.seg_editor.changed.connect(lambda: self._touch('segments'))
+            self.seg_editor.enter.connect(self.commit)
+            self._w['segments'] = self.seg_editor
+            move_seg_idx.append(len(rows))
+            rows.append(('分段', self.seg_editor))
         elif ty == 'camera':
             if M.intro_camera_from(a):            # 持续镜头（跨页）：起点 → 终点
                 rows += [('起点 X', _row(self._num('from_cx', 10))), ('起点 Y', _row(self._num('from_cy', 10))),
@@ -1443,7 +1488,10 @@ class ActionEditor(QWidget):
             self._w['expr'] = fc
             self.frames_lab = _wrap('', 'dim')
             rows += [('表情帧', fc), ('', self.frames_lab)]
-        self._grid('参数（可编辑）', rows)
+        pkeys = self._grid('参数（可编辑）', rows)
+        if ty == 'move':
+            self._move_abs_rows = tuple(w for i in move_abs_idx for w in (pkeys[i], rows[i][1]))
+            self._move_seg_rows = tuple(w for i in move_seg_idx for w in (pkeys[i], rows[i][1]))
         self.notes = QVBoxLayout()
         self.notes.setContentsMargins(14, 0, 0, 2)
         self.notes.setSpacing(3)
@@ -1474,7 +1522,10 @@ class ActionEditor(QWidget):
                 rows.append(('', _wrap(f'{lo}～{DUR_RANGE[1]} ms' + ('（0＝CG 退场后在黑／白场内直接设好）' if lo == 0 else ''), 'dim')))
             self.curve_btns, seg = self._seg(CURVES, self._on_curve)
             rows.append(('节奏', seg))
-        keys = self._grid('时间', rows)
+        header = SectionHeader('时间')
+        keys = self._grid(header, rows)
+        if ty == 'move':
+            self._move_time_rows = (header,) + tuple(w for i in range(len(rows)) for w in (keys[i], rows[i][1]))
         if ty in ('enter', 'exit'):
             self.curve_row = (keys[-1], seg)
         self.time_notes = QVBoxLayout()
@@ -1496,6 +1547,26 @@ class ActionEditor(QWidget):
         box.addWidget(_wrap('按「应用修改」或 Enter 生效（可撤销）。', 'dim'))
         self._v.addLayout(box)
 
+    def _move_start_pos(self, target):
+        A = self.S0['actors'].get(target)
+        if A:
+            return float(A['x']), float(A['y'])
+        act = self.P.actor(self.sc, target)
+        if act:
+            base = self.P.base_of(act)
+            return float(base['x']), float(base['bottomY'])
+        return None
+
+    def _is_seg_mode(self):
+        return self.typ == 'move' and bool(self.move_mode_btns.get('seg') and self.move_mode_btns['seg'].isChecked())
+
+    def _update_move_start_hint(self, target):
+        pos = self._move_start_pos(target)
+        if self.seg_editor is not None:
+            self.seg_editor.set_start_pos(pos)
+        if self.move_start_lab is not None:
+            self.move_start_lab.setText(f'这一拍开始时：X {js_round(pos[0])} · 底边 Y {js_round(pos[1])}' if pos else '')
+
     # ---- 读：工程里的值 → 输入框（屏蔽信号，不算改动）
     def revert(self, emit=True):
         a, q, ty = self.a, self.a['p'], self.typ
@@ -1503,7 +1574,9 @@ class ActionEditor(QWidget):
         if ty != 'camera':
             self._orig['target'] = a['target']
         if ty == 'move':
-            self._orig.update(x=q.get('x'), y=q.get('y'), curve=a.get('curve'))
+            segs = M.move_segments(a)
+            self._orig.update(x=q.get('x'), y=q.get('y'), curve=a.get('curve'),
+                              segments=copy.deepcopy(segs) if segs is not None else None)
         elif ty == 'camera':
             self._orig.update(cx=q.get('cx'), cy=q.get('cy'), zoom=q.get('zoom'), curve=a.get('curve'))
             f = M.intro_camera_from(a)
@@ -1524,7 +1597,8 @@ class ActionEditor(QWidget):
             self._orig.update(body=q.get('body'), policy=q.get('policy'), expr=q['expr'] if 'expr' in q else None)
         else:
             self._orig['expr'] = q.get('expr')
-        blockers = [QSignalBlocker(w) for w in list(self._w.values()) + ([self.keep_y] if ty == 'move' else [])]
+        blockers = [QSignalBlocker(w) for w in list(self._w.values())
+                    + ([self.keep_y] + list(self.move_mode_btns.values()) if ty == 'move' else [])]
         try:
             if 'target' in self._w:
                 cb = self._w['target']
@@ -1539,10 +1613,22 @@ class ActionEditor(QWidget):
                 pc = self._w['preset']
                 pc.setCurrentIndex(max(0, pc.findData(self._orig['preset'])))
             if ty == 'move':
-                y = self._orig['y']
-                self.keep_y.setChecked(y is None)
-                A = self.S0['actors'].get(a['target'])
-                self._show_num(self._w['y'], y if y is not None else (A['y'] if A else self.P.base_of(self.P.actor(self.sc, a['target']))['bottomY']))
+                pos = self._move_start_pos(a['target'])
+                x0, y0 = pos if pos else (640.0, 780.0)
+                segs = self._orig['segments']
+                self.move_mode_btns['seg' if segs is not None else 'abs'].setChecked(True)
+                self._update_move_start_hint(a['target'])
+                if segs is not None:
+                    self.seg_editor.set_segments(segs)
+                    tdx, tdy = M.move_segments_total(segs)
+                    self._show_num(self._w['x'], M.clamp(js_round(x0 + tdx), *MOVE_X))
+                    self.keep_y.setChecked(abs(tdy) < 1e-6)
+                    self._show_num(self._w['y'], y0 if abs(tdy) < 1e-6 else M.clamp(js_round(y0 + tdy), *MOVE_Y))
+                else:
+                    y = self._orig['y']
+                    self.keep_y.setChecked(y is None)
+                    self._show_num(self._w['y'], y if y is not None else y0)
+                    self.seg_editor.set_segments(MS.segments_from_abs(x0, y0, self._orig['x'], y, a.get('dur'), a.get('curve')))
             if ty == 'expr':
                 self._fill_frames(a['target'], self._orig['expr'])
             elif ty == 'swap':
@@ -1643,8 +1729,47 @@ class ActionEditor(QWidget):
             self.mark(None, emit=False)
         self._refresh()
 
+    def _on_move_mode(self, mode):
+        pos = self._move_start_pos(self.value('target'))
+        x0, y0 = pos if pos else (640.0, 780.0)
+        if mode == 'seg':
+            if self._orig.get('segments') is None and 'segments' not in self._touched:
+                y = None if self.keep_y.isChecked() else self._w['y'].value()
+                bl = QSignalBlocker(self.seg_editor)
+                try:
+                    self.seg_editor.set_segments(MS.segments_from_abs(
+                        x0, y0, self._w['x'].value(), y, self._w['dur'].value(), self.value('curve')))
+                finally:
+                    bl.unblock()
+            self._touch('segments')
+        else:
+            if self._orig.get('segments') is not None:
+                segs = self.seg_editor.segments_value()
+                tdx, tdy = M.move_segments_total(segs)
+                tot = M.move_segments_dur(segs)
+                lo = 0 if zero_dur_ok(self.b, 'move') else DUR_RANGE[0]
+                bl = [QSignalBlocker(self._w[f]) for f in ('x', 'y', 'dur')] + [QSignalBlocker(self.keep_y)]
+                try:
+                    if 'x' not in self._touched:
+                        self._show_num(self._w['x'], M.clamp(js_round(x0 + tdx), *MOVE_X))
+                    if 'y' not in self._touched:
+                        self.keep_y.setChecked(abs(tdy) < 1e-6)
+                        self._show_num(self._w['y'], y0 if abs(tdy) < 1e-6 else M.clamp(js_round(y0 + tdy), *MOVE_Y))
+                    if 'dur' not in self._touched:
+                        self._show_num(self._w['dur'], M.clamp(js_round(tot), lo, DUR_RANGE[1]))
+                finally:
+                    for b in bl:
+                        b.unblock()
+                if not any(btn.isChecked() for btn in self.curve_btns.values()):
+                    self.curve_btns[3].setChecked(True)
+                self._touched.update(('segments', 'x', 'y', 'dur', 'curve'))
+            self._touch('segments')
+
     def _on_target(self):
         self._touch('target')
+        if self.typ == 'move':
+            self._update_move_start_hint(self._w['target'].currentData())
+            self._refresh()
         if self.typ == 'swap':        # 同一角色的另一个实例：立绘列表相同，「这一拍之前」按新对象重标
             bc = self._w['body']
             cur = bc.currentData()
@@ -1711,10 +1836,34 @@ class ActionEditor(QWidget):
             return next((v for v, btn in self.curve_btns.items() if btn.isChecked()), self._orig.get('curve'))
         if f == 'dur' and self.typ in ('expr', 'swap'):
             return 0 if self.mode_btns['cut'].isChecked() else self._w['dur'].value()
+        if f == 'segments':
+            return self.seg_editor.segments_value() if self._is_seg_mode() else None
         return self._w[f].value()
 
     def edits(self):
         """作者动过、且与工程里不同的字段。入退场换成不是滑动的方式后，节奏不再显示，也不算改动。"""
+        if self.typ == 'move':
+            out = {}
+            if 'target' in self._touched:
+                v = self.value('target')
+                if not _same(v, self._orig.get('target')):
+                    out['target'] = v
+            if self._is_seg_mode():
+                v = self.value('segments')
+                if not _same(v, self._orig.get('segments')):
+                    out['segments'] = v
+                return out
+            if self._orig.get('segments') is not None:
+                out.update(segments=None, x=self.value('x'), y=self.value('y'),
+                           dur=self.value('dur'), curve=self.value('curve'))
+                return out
+            for f in sorted(self._touched):
+                if f in ('target', 'segments'):
+                    continue
+                v = self.value(f)
+                if not _same(v, self._orig.get(f)):
+                    out[f] = v
+            return out
         out = {}
         for f in sorted(self._touched):
             if f == 'curve' and self.typ in ('enter', 'exit') and self.value('preset') not in SLIDES:
@@ -1756,7 +1905,16 @@ class ActionEditor(QWidget):
     def _refresh(self, emit=True):
         ty = self.typ
         if ty == 'move':
+            seg_on = self._is_seg_mode()
             self._w['y'].setEnabled(not self.keep_y.isChecked())
+            for btn in self.move_mode_btns.values():
+                btn.setText(('● ' if btn.isChecked() else '') + btn.property('label'))
+            for w in self._move_abs_rows:
+                w.setVisible(not seg_on)
+            for w in self._move_seg_rows:
+                w.setVisible(seg_on)
+            for w in self._move_time_rows:
+                w.setVisible(not seg_on)
         if ty in ('expr', 'swap'):
             blend = self.mode_btns['blend'].isChecked()
             self._w['dur'].setEnabled(blend)
@@ -1810,19 +1968,28 @@ class ActionEditor(QWidget):
 
         def note(text, role='dim', box=self.notes):
             box.addWidget(_wrap(text, role))
+        is_seg_move = ty == 'move' and self._is_seg_mode()
         for f in ('x', 'y', 'cx', 'cy', 'zoom', 'sx', 'sy', 'z', 'dur'):
+            if is_seg_move and f in ('x', 'y', 'dur'):
+                continue
             v = self._orig.get(f)
             if f in self._w and M.is_num(v) and not (M.is_int(v) and -999999 <= v <= 999999):
                 note(f'工程里的{FIELD_LABEL[f]}是 {M.fmt_val(v)}（这里显示为整数）；不改这一项就保持原值。', 'warn',
                      self.time_notes if f == 'dur' else self.notes)
         if ty == 'move':
-            v = q.get('x')
-            if M.is_num(v) and not (MOVE_X[0] <= v <= MOVE_X[1]):
-                note(f'现在的目标 X {M.fmt_val(v)} 不在 {MOVE_X[0]}～{MOVE_X[1]} 内，没有自动修改。', 'warn')
-            v = q.get('y')
-            if M.is_num(v) and not (MOVE_Y[0] <= v <= MOVE_Y[1]):
-                note(f'现在的目标底边 Y {M.fmt_val(v)} 不在 {MOVE_Y[0]}～{MOVE_Y[1]} 内，没有自动修改。', 'warn')
-            note('保持当前高度：只改横向位置。')
+            if is_seg_move:
+                if a.get('originalMotion') is not None:
+                    dx, dy = M.move_segments_total(self.seg_editor.segments_value())
+                    if abs(dx) > .01 or abs(dy) > .01:
+                        note('另存原作时，最后一段需回到起点。', 'warn')
+            else:
+                v = q.get('x')
+                if M.is_num(v) and not (MOVE_X[0] <= v <= MOVE_X[1]):
+                    note(f'现在的目标 X {M.fmt_val(v)} 不在 {MOVE_X[0]}～{MOVE_X[1]} 内，没有自动修改。', 'warn')
+                v = q.get('y')
+                if M.is_num(v) and not (MOVE_Y[0] <= v <= MOVE_Y[1]):
+                    note(f'现在的目标底边 Y {M.fmt_val(v)} 不在 {MOVE_Y[0]}～{MOVE_Y[1]} 内，没有自动修改。', 'warn')
+                note('保持当前高度：只改横向位置。切到「分段移动」可按多段相对位移编辑。')
         elif ty == 'camera':
             R = cam_zoom_range(P, sc, self.picks, b, self.caps, self.T)
             note(cam_zoom_note(R), 'warn' if R['mode'] == 'none' else 'dim')
@@ -1862,15 +2029,16 @@ class ActionEditor(QWidget):
                 note(f'保存的时长是 {M.fmt_val(d)} ms，不在 {EXPR_BLEND_MIN}～{EXPR_BLEND_MAX} ms 内。保持原值，改了才会写入。',
                      'warn', self.time_notes)
             note(f'默认 {EXPR_BLEND_DEFAULT}ms 渐变，直接切换为 0 ms。', box=self.time_notes)
-        if ty in MOTION_TYPES and not M.intro_camera_from(a):
+        if ty in MOTION_TYPES and not M.intro_camera_from(a) and not is_seg_move:
             d = a.get('dur')
             lo = 0 if zero_dur_ok(b, ty) else DUR_RANGE[0]
             if M.is_num(d) and not (lo <= d <= DUR_RANGE[1]):
                 note(f'现在的时长 {M.fmt_val(d)} ms 不在 {lo}～{DUR_RANGE[1]} ms 内，没有自动修改。', 'warn', self.time_notes)
         B = self.B
-        note(f'与节拍 {P.beat_label(sc, b["id"])} 的其他动作同时开始'
-             + ('；玩家提前点击时，会等本动作完成再进入下一节拍' if B is not None and B.click is not None else '') + '。',
-             box=self.time_notes)
+        if not is_seg_move:
+            note(f'与节拍 {P.beat_label(sc, b["id"])} 的其他动作同时开始'
+                 + ('；玩家提前点击时，会等本动作完成再进入下一节拍' if B is not None and B.click is not None else '') + '。',
+                 box=self.time_notes)
         for p in beat_problems(P, sc, self.picks, b, self.caps, self.T):
             if p['action'] == a['id']:
                 note('检查：' + p['msg'], 'warn')
@@ -2007,4 +2175,5 @@ class ActionEditor(QWidget):
 
 FIELD_LABEL = {'target': '对象', 'x': '目标 X', 'y': '目标底边 Y', 'cx': '中心 X', 'cy': '中心 Y', 'zoom': '倍率',
                'expr': '表情帧', 'dur': '时长', 'curve': '节奏', 'preset': '方式', 'alpha': '不透明度',
-               'sx': '横向缩放', 'sy': '纵向缩放', 'z': '目标 Z', 'deg': '角度', 'body': '换成', 'policy': '尺寸方针'}
+               'sx': '横向缩放', 'sy': '纵向缩放', 'z': '目标 Z', 'deg': '角度', 'body': '换成', 'policy': '尺寸方针',
+               'segments': '分段移动'}

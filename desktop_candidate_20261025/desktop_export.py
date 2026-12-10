@@ -232,6 +232,9 @@ def intro_problem(P, sids, ti, nm):
     scenes = [P.scenes[s] for s in sids if s in P.scenes and has_intro(P.scenes[s])]
     if not scenes:
         return ''
+    # 原作导入的跨页长镜头（经过普通台词继续）：原生引言只到台词前，不能照原作输出，只能「导出完整 HCB」原样写回
+    if any(_obj(a) and a.get('originalLongCamera') is not None for sc in scenes for b in all_beats(sc) for a in b.get('actions') or []):
+        return '测试副本无法保留跨台词移动的长镜头。请用「文件 → 导出完整 HCB」原样写回。'
     cap = ti.get('intro') if _obj(ti) else None
     if not _obj(cap) or cap.get('supported') is not True:
         msg = cap.get('message') if _obj(cap) and _str(cap.get('message')) else ''
@@ -398,6 +401,9 @@ def plan(P, kind, sid, caps):
         if any(has_movie(s) for s in scenes) and not sx['mv_chap']:
             return no('这一章有 OP 影片：现在的后端还不能把影片放进整章（后台需重载）')
         nat = api == 'gchapter'
+    if any(a.get('type') == 'move' and 'segments' in a['p'] for sid in sids
+           for beat in all_beats(P.scenes[sid]) for a in beat.get('actions', ())):
+        return no('分段移动请用「导出完整 HCB」写回原作。普通场景导出暂不支持分段移动。')
     out.update(api=api, nat=nat)
     if nat:
         if sx['ti'] == 'bad':

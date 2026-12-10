@@ -430,7 +430,8 @@ def compile_scene(target, program, anchor, *, graphics_imports=None, audio_bindi
     source = context.document.original_bytes
     code, events, references, stamps = bytearray(b"\x01\0\0" if threaded_state else b""), [], [], {}
     if scene_state is not None:
-        scene_state.start(code)
+        scene_state.start(code, stage_hook=anchor.get('hcb_offset')
+                          if any(e['kind'] == 'Background' for e in program['events']) else None)
     portrait_scene, camera, choices, blur, screen = None, None, None, None, None
     cg = None
     sway = None
@@ -1427,7 +1428,8 @@ class NativeSceneExporter:
         if not _cg_native_state_candidate and ordinary_state_requested:
             from .native_scene_state import NativeSceneState
             try:
-                scene_state = NativeSceneState(target, **(dict(image_ed_slot=image_ed.slot) if has_ed else {}))
+                scene_state = NativeSceneState(target, image_ed_slot=image_ed.slot if has_ed else None,
+                    authored_portraits=any(e['kind'] == 'Portrait' for e in program['events']))
                 native_state = {}
             except (ValueError, KeyError) as exc:
                 restore_pending = str(exc)

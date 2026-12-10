@@ -22,15 +22,16 @@ OP 影片按影片的播放位置推进（播完才进下一拍）、图片字�
 ・CG 转场（p.transition 或所在的转场节拍）：直切＝开始时换好；溶解＝新旧交叉淡化；黑 / 白场＝遮住到一半时换好再亮回来；
   只遮盖＝遮住后换好并保持遮住；淡入恢复＝开始时换好再揭开；原作遮罩不模拟（写明后直接切换）。CG 本身不再另外渐显。
   单独的 CG 构图：黑 / 白场画遮盖，溶解与遮罩只演示构图运动并写明未模拟（指定值不丢）。
-・场景内原作遮罩节拍（第十一阶段）：不画遮盖（空的遮罩拍＝当前画面到当前画面，不会变黑），同拍动作照常，写明效果未模拟。
+・场景内原作遮罩节拍：已登记遮罩时让上一幅完整画面按遮罩渐隐。
   选了转场的 CG 退场：回到显示 CG 之前保留的舞台（背景与在场立绘），不留黑 / 白场。
 """
 from __future__ import annotations
 
 import copy
 import math
+from bisect import bisect_right
 
-from PySide6.QtCore import QElapsedTimer, QObject, QTimer, Signal
+from PySide6.QtCore import QElapsedTimer, QObject, Qt, QTimer, Signal
 
 import desktop_model as M
 
@@ -54,14 +55,15 @@ def ease(curve, p):
 
 
 def prog(a, local):
-    d = a.get('dur') or 0
+    segs = M.move_segments(a) if a.get('type') == 'move' else None
+    d = M.move_segments_dur(segs) if segs is not None else (a.get('dur') or 0)
     return 1.0 if d <= 0 else M.clamp(local / d, 0.0, 1.0)
 
 
 # ---------------------------------------------------------------- 状态
 def initial_state(P, sc):
     S = {'bg': sc['setup'].get('bg'), 'bgPrev': None, 'bgMix': 1, 'blur': 0, 'cg': sc['setup'].get('cg'),
-         'cgPrev': None, 'cgMix': 1, 'cgx': dict(CGX0), 'cg_keep': None, 'cover': {'color': '#000', 'a': 0},
+         'cgPrev': None, 'cgMix': 1, 'cgx': dict(sc['setup'].get('originalCgView', CGX0)), 'cg_keep': None, 'cover': {'color': '#000', 'a': 0},
          'cam': M.opening_camera(sc), 'introCam': None, 'actors': {}, 'sway': {}, 'text': None, 'bi': -1,
          'particle': None}            # 第二十六阶段：当前粒子预设（每个场景从「关」开始；只显示标记，不绘制）
     for a in sc['actors']:
@@ -69,20 +71,34 @@ def initial_state(P, sc):
         S['actors'][a['key']] = {'vis': bool(a['atStart']), 'x': b['x'], 'y': b['bottomY'], 'h': b['height'],
                                  'z': b['depth'], 'alpha': 255 if a['atStart'] else 0, 'sx': 100, 'sy': 100, 'r': 0,
                                  'expr': a['expr'], 'body': a['body'], 'src_h': None, 'og': None}
+    M.apply_portrait_groups(S, sc['setup'])
+    for key, tint in sc['setup'].get('originalTints', {}).items():
+        if key in S['actors']:
+            S['actors'][key]['tint'] = tuple(tint)
+    S['fill'] = sc['setup'].get('originalFill')
+    S['bgPlane'] = sc['setup'].get('originalBgPlane')
+    cover = 'white' if sc['setup'].get('originalWhite') else sc['setup'].get('originalCover')
+    if cover:
+        S['cover'] = M.native_cover(cover)
+    S['stageFx'] = dict(sc['setup'].get('stageFx', {}))
+    if sc['setup'].get('actorFx'):
+        S['actorFx'] = sc['setup']['actorFx']
     return S
 
 
 def apply_transition(S, F, b, p):
     m = b.get('method')
     col = '#fff' if str(m).startswith('white') else '#000'
-    if m in ('black_out', 'white_out'):
+    if m == 'color_out':
+        col = b['originalCoverColor']
+    if m in ('black_out', 'white_out', 'color_out'):
         S['cover'] = {'color': col, 'a': lerp(F['cover']['a'], 1, p)}
     elif m == 'reveal':
         S['cover'] = {'color': F['cover']['color'], 'a': lerp(F['cover']['a'], 0, p)}
     elif m in ('black_return', 'white_return'):
         S['cover'] = {'color': col, 'a': p * 2 if p < .5 else (1 - p) * 2}
     elif m == 'dissolve':
-        S['cover'] = {'color': '#888', 'a': math.sin(p * math.pi) * .25}
+        S['cover'] = {'color': '#000', 'a': 0}
 
 
 def swap_alpha_kind(y):
@@ -121,7 +137,7 @@ def swap_alpha_at(l, o0, p):
     return {'o': o * (1 - p), 'n': t * p, 't': o * (1 - p) + t * p}
 
 
-def apply_action(P, S, F, a, p, sc):
+def apply_action(P, S, F, a, p, sc, local=None):
     t, typ, q = a['target'], a['type'], a['p']
     if t == 'audio':
         return  # 声音不改变画面（声音由 desktop_audio 另外放）
@@ -131,11 +147,19 @@ def apply_action(P, S, F, a, p, sc):
                     'zoom': lerp(F['cam']['zoom'], q['zoom'], e)}
         return
     if t == 'cgview':
+        if a.get('originalCgFrame') is not None:
+            if a['curve'] == 4:
+                e = 2*p*p if p < .5 else 1-2*(1-p)**2
+            # Original moves interpolate X/Y and depth before projection.
+            e = e*F['cgx']['s'] / lerp(q['s'], F['cgx']['s'], e)
         S['cgx'] = {'x': lerp(F['cgx']['x'], q['x'], e), 'y': lerp(F['cgx']['y'], q['y'], e), 's': lerp(F['cgx']['s'], q['s'], e)}
         return
     if t == 'stage':
         if typ == 'bg':
+            S['bgPrevPlane'], S['bgPlane'] = S.get('bgPlane'), q.get('originalBgPlane')
             S['bgPrev'], S['bg'], S['bgMix'], S['blur'] = F['bg'], q['bg'], p, 0
+            S.pop('fill', None)
+            S['stageFx'].pop('stars', None)
         elif typ == 'bgblur':
             S['blur'] = lerp(F['blur'], M.clamp(q['amount'], 0, 100), p)
         elif typ == 'cg':
@@ -156,6 +180,11 @@ def apply_action(P, S, F, a, p, sc):
         return
     act = P.actor(sc, t)
     base = P.base_of(act) if act else {'x': A['x'], 'bottomY': A['y'], 'height': A['h'], 'depth': A['z']}
+    if typ == 'tint':
+        A['tint'] = tuple(q[k] for k in 'rgb')
+        return
+    if typ in ('enter', 'swap'):
+        A.pop('tint', None)
     if typ == 'enter':
         # 再入场：位置与景深回到作者的入场基准，局部缩放复位；原点回到此刻身体的底边中点
         A.update(vis=True, y=base['bottomY'], h=A['src_h'] if A['src_h'] and act else base['height'], z=base['depth'],
@@ -182,9 +211,16 @@ def apply_action(P, S, F, a, p, sc):
         if p >= 1:
             A['vis'] = False
     elif typ == 'move':
-        A['x'] = lerp(FA['x'], q['x'], e)
-        if q.get('y') is not None:
-            A['y'] = lerp(FA['y'], q['y'], e)
+        segs = M.move_segments(a)
+        if segs is not None:
+            x0, y0 = (A['x'], A['y']) if (not FA['vis'] and A['vis']) else (FA['x'], FA['y'])
+            seg_local = local if local is not None else p * M.move_segments_dur(segs)
+            dx, dy = M.move_segments_offset(segs, seg_local, done=(p >= 1.0))
+            A['x'], A['y'] = x0 + dx, y0 + dy
+        else:
+            A['x'] = lerp(FA['x'], q['x'], e)
+            if q.get('y') is not None:
+                A['y'] = lerp(FA['y'], q['y'], e)
     elif typ == 'fade':
         A['alpha'] = lerp(FA['alpha'], q['alpha'], p)
     elif typ == 'scale':
@@ -233,7 +269,7 @@ def apply_action(P, S, F, a, p, sc):
         if (a.get('dur') or 0) > 0 and p < 1 and FA['vis'] and (FA['body'] != A['body'] or FA['expr'] != A['expr']
                                                                or FA['h'] != A['h'] or FA['sx'] != A['sx'] or FA['sy'] != A['sy']):
             # 换装渐变：旧层＝换装前的身体＋表情、换装前的框（高与局部缩放），与新层按同一进度线性交叉淡化
-            A['sw'] = {'body': FA['body'], 'expr': FA['expr'], 'h': FA['h'], 'kx': FA['sx'] / A['sx'] if A['sx'] else 1,
+            A['sw'] = {'body': FA['body'], 'expr': FA['expr'], 'tint': FA.get('tint'), 'h': FA['h'], 'kx': FA['sx'] / A['sx'] if A['sx'] else 1,
                        'ky': FA['sy'] / A['sy'] if A['sy'] else 1, 'p': max(0.0, p), 'og': og}
 
 
@@ -253,6 +289,8 @@ def nod_pixels(P, sc, a, A, factor):
         return None, '点头：幅度无效，未能模拟'
     if q.get('unit') != 'script':
         return float(amp), f'点头 {M.fmt_val(amp)} 编辑像素（1280×720）'
+    if a.get('originalPreset') == 1 and P.data.get('originalHcb', {}).get('sourceId') == 'hoshi':
+        factor = 1.8
     if not (M.is_num(factor) and factor > 0):
         return None, f'点头 {M.fmt_val(amp)} 脚本单位：没有读到输出目标的 script_y_factor，未能模拟位移'
     body = P.body(A['body'])
@@ -340,9 +378,77 @@ def _cxs_setup(b):
                     and not ((a.get('dur') or 0) > 0) and a['type'] in CXS_TYPES for a in acts))
 
 
+def _fx_ratio(fx, duration=None):
+    """Arm ms -> stage ms for an illustration, as the stage samples it."""
+    intro = fx.get('introMs') or 0
+    d = fx.get('duration', intro) if duration is None else duration
+    return (d / intro if intro else 1) or 1
+
+
+def _fx_elapsed(fx, t, hold):
+    """Stage ms the illustration effect has run at timeline time t (holds before t
+    count, as for the running clock; an inherited effect without a beat duration
+    starts with its intro done, as the stage draws it)."""
+    start = fx.get('start', 0)
+    pre = 0 if 'duration' in fx else fx.get('introMs') or 0
+    return pre + t - start + sum(h['ms'] for h in hold or () if start <= h['t'] < t)
+
+
+def _carry_loops(q, dur, old, t, hold):
+    """Layers of a new illustration start whose thread loops carry on from the live
+    one (same plane and thread): the loop keeps its phase across the picture change."""
+    r_new = _fx_ratio(q, dur)
+    by_plane = {l.get('plane'): l for l in old.get('layers') or ()}
+    out = []
+    for layer in q['layers']:
+        was = by_plane.get(layer.get('plane'))
+        if (layer.get('carry') and was and was.get('loop') and 'loopEnd' not in was
+                and was.get('threadBody') == layer.get('threadBody')):
+            clock = _fx_elapsed(old, t, hold) - was.get('delay', 0) * _fx_ratio(old)
+            # (A loopEnd from this arm's own exit stays in this start's arm time.)
+            layer = dict(layer, delay=-clock / r_new)
+        out.append(layer)
+    return out
+
+
+def _exit_loops(fx, exits, t, hold):
+    """The live layers with the stop's ThreadExit applied: the loop of the matching
+    thread ends at this beat's start plus the exit's arm time, in the live effect's
+    own arm time; ``loopKeep`` axes finish the motion they are in."""
+    r = _fx_ratio(fx)
+    out = []
+    for layer in fx.get('layers') or ():
+        e = next((e for e in exits if e['plane'] == layer.get('plane')
+                  and e['threadBody'] == layer.get('threadBody')), None)
+        if e is not None and layer.get('loop') and 'loopEnd' not in layer:
+            layer = dict(layer, loopEnd=_fx_elapsed(fx, t + e['at'], hold) / r, loopKeep=e['keep'])
+        out.append(layer)
+    return out
+
+
 def apply_beat(P, S, B, local, done, sc, ctx=None):
     """ctx＝{'nod_factor': 输出目标的 script_y_factor 或 None}（只有试演时钟给；静止状态与检查不需要）。"""
     b = B.b
+    # Capture the outgoing set before a native clearStage drops its CG and snow.
+    dissolve = b['kind'] == 'transition' and b.get('method') == 'dissolve' and (b.get('dur') or 0) > 0
+    masked = (b['kind'] == 'transition' and b.get('method') == 'mask'
+              and b.get('mask') in P.data.get('originalHcb', {}).get('images', {}))
+    if not done:
+        wipe = next((a for a in b['actions'] if a['type'] == 'stageFx' and a['p'].get('wipe')
+                     and a['p']['wipe'] in P.data.get('originalHcb', {}).get('images', {})
+                     and local < a['dur']), None)
+        fade_ms = b.get('originalAsyncFade') or (b['dur'] if dissolve or masked else 0)
+        if wipe or local < fade_ms:
+            S['dissolveFrom'] = copy.deepcopy(S)
+            S['dissolveOpacity'] = 1 - local / (wipe['dur'] if wipe else fade_ms)
+            if wipe:
+                S['maskPreview'] = (wipe['p']['wipe'], 1 - S['dissolveOpacity'])
+    M.apply_portrait_groups(S, b)
+    if b.get('originalFill'):
+        M.clear_after_fade(S)
+        S.update(fill=b['originalFill'], cover={'color': '#000', 'a': 0})
+    elif 'clearStage' in b.get('stageSetup', ()):
+        S.update(bg=None, cg=None, cg_keep=None, cgx=dict(CGX0), actorFx=None, particle=None)
     notes = S.setdefault('notes', [])
     clk = (ctx or {}).get('clk')
     hold = clk['hold'] if clk else None
@@ -350,7 +456,7 @@ def apply_beat(P, S, B, local, done, sc, ctx=None):
     # 或这一拍换背景时收到作者终点（同后端「结束引言」）。新的镜头动作接替它（从此刻的取景开始）
     ic = S.get('introCam')
     if ic is not None:
-        if M.intro_cam_ends(b):
+        if M.intro_cam_ends(b, ic):
             S['cam'], S['introCam'] = M.intro_cam_end(ic), None
         else:
             S['cam'], end = M.intro_cam_at(ic, B.start, hold)
@@ -366,7 +472,7 @@ def apply_beat(P, S, B, local, done, sc, ctx=None):
     for A in S['actors'].values():   # 渐变记录只属于正在进行的那一拍
         A.pop('xf', None)
         A.pop('sw', None)
-    F = {'actors': copy.deepcopy(S['actors']), 'cam': dict(S['cam']), 'cgx': dict(S['cgx']), 'cover': dict(S['cover']),
+    F = {'actors': {k: dict(v) for k, v in S['actors'].items()}, 'cam': dict(S['cam']), 'cgx': dict(S['cgx']), 'cover': dict(S['cover']),
          'bg': S['bg'], 'cg': S['cg']}
     S['bi'] = B.i
     acts = b['actions']
@@ -412,11 +518,15 @@ def apply_beat(P, S, B, local, done, sc, ctx=None):
         if a['target'] == 'stage' and a['type'] in ('cg', 'cgexit'):
             tx, _src = M.cg_tx(b, a)
             if tx is not None:
-                apply_cg_tx(S, F, a, tx, tx_p(tx), keep, notes if not done else [])
+                # The complete set is blended once, including the CG.
+                progress = 1.0 if (dissolve or masked) and _src == 'beat' else tx_p(tx)
+                apply_cg_tx(S, F, a, tx, progress, keep, notes if not done else [])
                 return
         x = mg[id(a)] if id(a) in mg else a
         if x:
-            apply_action(P, S, F, x, 1.0 if done else prog(x, local), sc)
+            if not done and x['type'] in ('swap', 'expr') and not x.get('dur'):
+                x = dict(x, dur=M.act_dur(b, x))
+            apply_action(P, S, F, x, 1.0 if done else prog(x, local), sc, local=None if done else local)
     for a in acts:
         if a['type'] == 'enter':
             run(a)
@@ -442,9 +552,25 @@ def apply_beat(P, S, B, local, done, sc, ctx=None):
         fin = (r['fin'].get('sx', FA['sx']), r['fin'].get('sy', FA['sy']), r['fin'].get('z', FA['z']))
         mv, e = r['mv'], 0.0
         if mv is not None:
+            segs = M.move_segments(mv)
+            if segs is not None:
+                if held(mv):
+                    A['x'], A['y'] = M.anchor_at(FA, A, None, 0.0, fin, P.cam_d())
+                elif done:
+                    dx, dy = M.move_segments_total(segs)
+                    A['x'], A['y'] = M.anchor_at(FA, A, (FA['x'] + dx, FA['y'] + dy), 1.0, fin, P.cam_d())
+                else:
+                    dx, dy = M.move_segments_offset(segs, local, done=False)
+                    bx, by = M.anchor_at(FA, A, (FA['x'], FA['y']), prog(mv, local), fin, P.cam_d())
+                    A['x'], A['y'] = bx + dx, by + dy
+                continue
             e = 0.0 if held(mv) else ease(mv.get('curve'), 1.0 if done else prog(mv, local))
             mv = (mv['p']['x'], mv['p']['y'] if mv['p'].get('y') is not None else FA['y'])
         A['x'], A['y'] = M.anchor_at(FA, A, mv, e, fin, P.cam_d())
+        if 'gesture' in r and not held(r['gesture']):
+            dx, dy = M.move_segments_offset(M.move_segments(r['gesture']), local, done=done)
+            A['x'] += dx
+            A['y'] += dy
     for m in fu:
         A, FA = S['actors'].get(m['a']['target']), F['actors'].get(m['a']['target'])
         if not A or not FA:
@@ -457,6 +583,111 @@ def apply_beat(P, S, B, local, done, sc, ctx=None):
             A['sw']['kn'] = v['n'] / v['t'] if v['t'] > 0 else 0
         if m['l']['type'] == 'exit':
             A['vis'] = p < 1
+    # HCB 4480/4481 uses a short movement from the final pose, not a full
+    # screen slide. Apply it after swap, depth and movement have been resolved.
+    for a in acts:
+        if a['type'] == 'actorFx':
+            if a['p']['op'] == 'start':
+                S['actorFx'] = dict(target=a['target'], p=a['p'], start=B.start)
+            elif S.get('actorFx'):
+                S['actorFx'] = None if done or local >= a['dur'] else dict(S['actorFx'], opacity=1-prog(a, local))
+        P.apply_native_entry(S, a)
+        mode = a.get('nativeMode')
+        if done or not mode or a['p'].get('preset') != 'fade':
+            continue
+        actor = S['actors'][a['target']]
+        t = ease(a['curve'], prog(a, local))
+        f = t if a['type'] == 'exit' else 1 - t
+        if 'nativeOffset' in a:
+            # 0x66886 offset in Studio units; x/y follow the perspective of the
+            # linearly interpolated native z, depth itself moves linearly.
+            o = a['nativeOffset']
+            wb = actor['z'] + P.cam_d()
+            wa = wb + o['z']
+            den = f * wa + (1 - f) * wb
+            g = f * wa / den if den > 0 else f
+            actor['x'] += o['x'] * g
+            actor['y'] += o['y'] * g
+            actor['z'] += o['z'] * f
+            continue
+        if 'nativeSlide' in a:
+            shift = a['nativeSlide'] * f
+            if mode in (1, 2, 5, 6, 7, 8):
+                actor['x'] += shift if mode in (1, 5, 7) else -shift
+            if mode in (3, 4, 5, 6, 7, 8):
+                actor['y'] += shift if mode in (3, 5, 6) else -shift
+            continue
+        z = actor['z'] + 200
+        actor['x'] += (1 if mode in (1,5) else -1) * 200000 / z * f
+        if mode in (5,6):
+            actor['y'] += 150000 / z * f
+        if mode == 15:
+            actor['z'] -= 300 * f
+    for a in acts:
+        if a['type'] == 'stageFx':
+            q = a['p']
+            if q['effect'] in M.TRANSIENT_EFFECTS:
+                if not done and local < a['dur']:
+                    S['stageFx'][q['effect']] = dict(q, start=B.start, duration=a['dur'])
+                else:
+                    S['stageFx'].pop(q['effect'], None)
+            elif q['op'] == 'start':
+                effect = dict(q, start=B.start, opacity=1 if done else prog(a, local))
+                if q['effect'] == 'illustration':
+                    effect.update(duration=a['dur'], opacity=1)
+                    old = S['stageFx'].get('illustration')
+                    if old and any(l.get('carry') for l in q['layers']):
+                        effect['layers'] = _carry_loops(q, a['dur'], old, B.start, hold)
+                    if old and not done and not q.get('wipe') and local < a['dur']:
+                        effect['previous'] = old
+                S['stageFx'][q['effect']] = effect
+            elif 'planes' in q:
+                # Instant release of the native plane range, on the stage as it is now.
+                M.release_stage_planes(S['stageFx'], q['planes'])
+            elif not done and local < a['dur'] and q['effect'] in S['stageFx']:
+                fade = dict(S['stageFx'][q['effect']], opacity=1-prog(a, local))
+                if q.get('threadExit'):
+                    # The threads stop where this beat's arm stops them (before the fade).
+                    fade['layers'] = _exit_loops(fade, q['threadExit'], B.start, hold)
+                if 'endScale' in q:
+                    # The loop thread stops before the planes fade and shrink.
+                    fade['freezeMs'] = fade.get('ms', 0)
+                    fade['exitScale'] = 1 + (q['endScale']/1000 - 1) * ease(a['curve'], prog(a, local))
+                if q.get('exit'):
+                    # Per-plane motions that run while the planes fade out.
+                    fade.update(exit=q['exit'], exitAt=local, exitRatio=a['dur'] / q['exitMs'])
+                S['stageFx'][q['effect']] = fade
+            else:
+                S['stageFx'].pop(q['effect'], None)
+    if S.get('particle') and M.particle_preview(P, S['particle']['preset']):
+        S['particle']['ms'] = B.start + (B.dur if done else local) + sum(e['ms'] for e in hold or ())
+    for key, effect in list(S['stageFx'].items()):
+        start = effect.get('start', 0)
+        elapsed = B.start + (B.dur if done else local) - start
+        if clk:
+            elapsed += sum(h['ms'] for h in clk['hold'] if start <= h['t'] <= clk['t'])
+        if key in M.TRANSIENT_EFFECTS and elapsed >= effect.get('duration', M.TRANSIENT_EFFECTS[key]):
+            del S['stageFx'][key]
+        else:
+            S['stageFx'][key] = dict(effect, ms=elapsed)
+    fx = S.get('actorFx')
+    if fx:
+        ms = B.start + (B.dur if done else local) - fx.get('start', 0)
+        if clk:
+            ms += sum(h['ms'] for h in clk['hold'] if fx.get('start', 0) <= h['t'] <= clk['t'])
+        timing = M.FLASH_TIMING.get(fx['p']['preset'])
+        duration = 650
+        if timing and not fx['p']['loop']:
+            step, fade = timing
+            # Initial layer, four crossfades, then fade the last pair together.
+            end = 5 * step
+            duration = end + fade
+            if ms >= end:
+                fx = dict(fx, opacity=min(fx.get('opacity', 1), max(0, (duration - ms) / fade)))
+        if not fx['p']['loop'] and ms >= duration:
+            S['actorFx'] = None
+        else:
+            S['actorFx'] = dict(fx, ms=ms)
     for a in acts:
         if a['type'] == 'sway' and M.is_obj(a.get('p')) and a['target'] in S['actors']:
             ax = 'y' if a['p'].get('axis') == 'y' else 'r'
@@ -475,7 +706,7 @@ def apply_beat(P, S, B, local, done, sc, ctx=None):
             tx = M.cg_tx(b, a)[0]
             if tx['type'] in ('black', 'white'):
                 S['cover'] = {'color': '#fff' if tx['type'] == 'white' else '#000', 'a': _tri(tx_p(tx))}
-            elif tx['type'] == 'mask' and tx_p(tx) < 1:
+            elif tx['type'] == 'mask' and not masked and tx_p(tx) < 1:
                 notes.append(mask_note(tx.get('mask')))
             elif tx['type'] == 'dissolve' and tx_p(tx) < 1:
                 notes.append(f'CG 构图的溶解 {tx.get("duration_ms")}ms：预览只演示构图运动，溶解效果未模拟（请在测试副本确认）')
@@ -493,8 +724,18 @@ def apply_beat(P, S, B, local, done, sc, ctx=None):
                 continue
             h = sum(e['ms'] for e in clk['hold'] if w['t0'] <= e['t'] <= clk['t'])
             A[w['ax']] = w['base'] + sway_off(w['p'], clk['t'] - w['t0'] + h)
+    if b.get('originalClearAfter') and (done or local >= b['dur']):
+        M.clear_after_fade(S)
+    if b.get('originalMaskCover'):
+        S['cover'] = M.native_cover(b['originalMaskCover'])
+    elif masked or b.get('originalAsyncFade') or (b.get('mask') == 'diss08' and b.get('method') == 'mask' and P.data.get('originalHcb')):
+        S['cover'] = {'color': '#fff', 'a': 0}
     if b['kind'] == 'transition' and b.get('method') == 'mask' and not done:
-        notes.append(mask_note(b.get('mask')))       # 场景内原作遮罩：不画遮盖（空遮罩拍不会变黑），写明未模拟
+        if masked:
+            S['maskPreview'] = (b['mask'], M.clamp(local / max(1,b['dur']), 0, 1))
+            S['bgPrev'], S['bgMix'] = None, 1
+        else:
+            notes.append(mask_note(b.get('mask')))
     if not S['cg'] and not S['cgPrev']:
         S['cgx'] = dict(CGX0)
     if done:
@@ -519,6 +760,7 @@ def fill_text(P, S, B, local, final, picks):
     b, k = B.b, B.b['kind']
     if k == 'line':
         S['text'] = {'kind': 'line', 'speaker': b['speaker'], 'text': b['text'],
+                     'originalSpeakerName': b.get('originalSpeakerName'),
                      'shown': len(b['text']) if final else int(local // TYPE_MS),
                      'waiting': final or (B.click is not None and local >= B.click - B.start)}
     elif k == 'intro':
@@ -562,21 +804,44 @@ def fill_text(P, S, B, local, final, picks):
 
 
 def state_at(P, sc, picks, t, T=None, ctx=None):
-    """时刻 t（毫秒，时间轴上）的舞台状态。只读工程：每次都从开场布置重算，结果是新的字典。"""
-    S = initial_state(P, sc)
+    """每条原作试演路线只保留少量已完成的节拍快照。当前帧始终在独立状态上计算。"""
     T = T or P.timing(sc, picks)
-    for B in T.beats:
+    cache = None
+    start = 0
+    if P.data.get('originalHcb') and T.beats:
+        if not hasattr(T, '_replayable'):
+            # Sway and continuous cameras also sample the live clock on earlier beats.
+            T._replayable = not any(a['type'] == 'sway' or M.intro_camera_from(a)
+                                    for B in T.beats for a in B.b['actions'])
+        if T._replayable:
+            clk = (ctx or {}).get('clk')
+            key = (id(P), id(sc), tuple(sorted(picks.items())),
+                   tuple((h['t'], h['ms']) for h in clk['hold']) if clk else None)
+            if getattr(T, '_frame_key', None) != key:
+                T._frame_key, T._frames = key, {}
+            cache = T._frames
+            pos = bisect_right(T.beats, t, key=lambda beat: beat.end)
+            start = max((i for i in cache if i <= pos), default=0)
+    S = copy.deepcopy(cache[start]) if start else initial_state(P, sc)
+    for i in range(start, len(T.beats)):
+        B = T.beats[i]
         if t < B.start:
             break
         local, done = t - B.start, t >= B.end
         apply_beat(P, S, B, local, done, sc, ctx)
+        if done and cache is not None and (i+1 == pos or (i+1) % 16 == 0):
+            if len(cache) >= 64:
+                del cache[next(iter(cache))]
+            cache[i+1] = copy.deepcopy(S)
         if not done:
             fill_text(P, S, B, local, False, picks)
+            P.apply_portrait_mask(sc, B.b, S)
             return S
     if T.beats and t >= T.total:
         last = T.beats[-1]
         fill_text(P, S, last, last.dur, True, picks)
         S['bi'] = last.i
+        P.apply_portrait_mask(sc, last.b, S)
     return S
 
 
@@ -588,6 +853,8 @@ def state_after(P, sc, picks, i, T=None):
         if B.i > i:
             break
         apply_beat(P, S, B, B.dur, True, sc)
+        if B.i == i:
+            P.apply_portrait_mask(sc, B.b, S)
     return S
 
 
@@ -636,11 +903,13 @@ class PlaybackController(QObject):
     衔接画面由同一个时钟推进；路线标记是试演状态（vals），每次进入场景里每拍 / 每个选项的变化只执行一次。
     离开场景（自动连播或点出口选项）前都先问 can_leave；不能离开时出口选项留在画面上，不执行它的变化。"""
     changed = Signal()
+    snow_frame = Signal(float)
     entered = Signal(str)       # 连播进入了另一个场景（先于这一帧的 changed）
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.timer = QTimer(self)
+        self.timer.setTimerType(Qt.TimerType.PreciseTimer)
         self.timer.setInterval(FRAME_MS)
         self.timer.timeout.connect(self._tick)
         self.clock = QElapsedTimer()
@@ -1058,13 +1327,26 @@ class PlaybackController(QObject):
             self._enter(x['to'], x['note'], keep_tx=True)
             if self.tx is None:
                 return
-        p = min(1.0, x['el'] / x['dur'])                  # 进入新场景之后：黑 / 白场淡入恢复；溶解＝旧画面淡出
+        # Start the reveal clock only when the incoming scene can be drawn.
+        S = self._state(0.0)
+        if not x.get('ready') and self.images:
+            st, why = self.images(S)
+            if st == 'err':
+                self.timer.stop()
+                self.playing, self.tx = False, None
+                self._set(0.0, 'stopped', f'连播所需图像读取失败：{why}')
+                return
+            if st == 'wait':
+                x['el'] = 0.0
+                msg = '正在读取下一场景的图像…'
+            else:
+                x['ready'] = True
+        p = min(1.0, x['el'] / x['dur'])
         if p >= 1:
             self.tx = None
             self.clock.restart()
             self._set(0.0, 'playing', f'连播：进入「{to_title}」{x["note"]}')
             return
-        S = self._state(0.0)
         if x['type'] in ('black', 'white'):
             S['cover'] = {'color': '#fff' if x['type'] == 'white' else '#000', 'a': max(S['cover']['a'], 1 - p)}
         else:
@@ -1164,8 +1446,13 @@ class PlaybackController(QObject):
         if B is None or B.i in self._prefetched:
             return
         self._prefetched.add(B.i)
-        nxt = [x for x in self.T.beats if x.i in (B.i, B.i + 1)]
-        self.prefetch([self._state(max(x.start, x.end - 1)) for x in nxt])
+        states = []
+        for x in self.T.beats[B.i:B.i+2]:
+            # Short-lived flashes, old expressions and masks may already be gone at beat end.
+            if x.b['actions'] or x.b.get('method') == 'mask':
+                states.append(self._state(x.start))
+            states.append(self._state(max(x.start, x.end - 1)))
+        self.prefetch(states)
 
     def _sway_wait(self, dt):
         """台词 / 引言等点击、等配音：时间轴不动，持续运动照常进行（记下等待时长；明确暂停不经过这里）。"""
@@ -1174,15 +1461,37 @@ class PlaybackController(QObject):
             L[-1]['ms'] += dt
         else:
             L.append({'t': self.t, 'ms': dt})
-        if self.S and (self.S.get('sway') or self.S.get('introCam')):    # 持续运动 / 持续镜头在等待中照常进行
+        if not self.S:
+            return
+        fx = self.S.get('actorFx')
+        effects = self.S.get('stageFx', {})
+        if (self.S.get('sway') or self.S.get('introCam') or (fx and not fx['p'].get('loop'))
+                or any(k in M.TRANSIENT_EFFECTS for k in effects)):
             self.S = self._state(self.t)
             self._decorate()
+            self.changed.emit()
+            return
+        snow = self.S.get('particle')
+        if snow and M.particle_preview(self.P, snow.get('preset')):
+            snow['ms'] = snow.get('ms', self.t) + dt
+            if not fx and not effects:
+                self.snow_frame.emit(snow['ms'])
+        if effects:
+            self.S['stageFx'] = {k: dict(v, ms=v.get('ms', 0) + dt) for k, v in effects.items()}
+        if fx:
+            # A looping overlay only needs its clock advanced while the line is held.
+            self.S['actorFx'] = dict(fx, ms=fx.get('ms', 0) + dt)
+        if fx or effects:
             self.changed.emit()
 
     def _tick(self):
         if not self.playing:
             self.timer.stop()
             return
+        snow = (self.S or {}).get('particle') or {}
+        interval = 16 if snow and M.particle_preview(self.P, snow.get('preset')) else FRAME_MS
+        if self.timer.interval() != interval:
+            self.timer.setInterval(interval)
         dt = min(MAX_STEP_MS, self.clock.restart())
         if self.tx is not None:                            # 连播的衔接画面：同一个时钟推进
             self._tx_step(dt)

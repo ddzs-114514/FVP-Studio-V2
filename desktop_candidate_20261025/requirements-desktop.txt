@@ -5,3 +5,5 @@ PySide6-Essentials==6.12.0
 shiboken6==6.12.0
 # Qt Multimedia：试演里在舞台上放映 OP 影片。没有它时其他功能照常，只是影片不能放映。
 PySide6-Addons==6.12.0
+# 原作选段的本地图像读取
+Pillow>=10.0

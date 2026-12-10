@@ -16,7 +16,7 @@ from .bin_archive import BinArchiveError, archive_entry_table_file
 from .gui_runtime import API_ROOT, GuiRuntimeError, ID_RE, SHA_RE, fingerprint, integer
 
 SCHEMA = "fvp-gui-audio/1"
-ARCHIVES = {"bgm.bin": "bgm", "bgm2.bin": "bgm", "se.bin": "se",
+ARCHIVES = {"bgm.bin": "bgm", "bgm2.bin": "bgm", "se.bin": "se", "se_env.bin": "se",
             "voice.bin": "voice", "voice2.bin": "voice"}
 MAX_BYTES = 128 * 1024 * 1024
 CACHE_BYTES = 64 * 1024 * 1024
@@ -90,6 +90,8 @@ class GuiAudio:
         limit = integer(limit, "列表长度", 1, 200)
         matches, refs = [], []
         for archive, track in ARCHIVES.items():
+            if archive == "se_env.bin":  # Imported ambience is addressed directly by the HCB.
+                continue
             if track != kind or not (self._source(sid).root / archive).is_file():
                 continue
             path, stamp, rows = self._table(sid, archive)

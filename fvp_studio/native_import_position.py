@@ -7,14 +7,12 @@ to Studio's cropped-bitmap bottom anchor. No scene camera or face alignment.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from copy import deepcopy
 from functools import lru_cache
-import hashlib
 from pathlib import Path
 
-from .hcb import parse_bytes
-from .native_import_size_discovery import _comparison, extract_hcb_size_rules
+from .native_import_size_discovery import _comparison, hcb_rule_source
 from .native_portrait_acceptance import (
     _DispatcherStackLayout, _direct_branch_literal, _embedded_native_form_pivots,
     _evaluate_pivot_branch, _extract_direct_xy_scales, _function_spans, _integer_value,
@@ -393,28 +391,13 @@ def _script_stamp(path):
     return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
 
 
-@dataclass(frozen=True)
-class _PositionSource:
-    source_sha256: str
-    syscall_names: dict
-
-
 @lru_cache(maxsize=16)
 def _position_source(path, stamp, expected_sha):
     script = Path(path)
-    raw = script.read_bytes()
-    if hashlib.sha256(raw).hexdigest() != expected_sha or _script_stamp(script) != stamp:
+    source = hcb_rule_source(script.read_bytes())
+    if source.source_sha256 != expected_sha or _script_stamp(script) != stamp:
         raise ValueError("来源脚本在原生大小与站位解析之间变化")
-    document = parse_bytes(raw, encoding="shift_jis")
-    rules = extract_hcb_size_rules(document)
-    spans = _function_spans(document)
-    dispatcher = next(span for span in spans if span.start == rules["dispatcher"])
-    needed = {dispatcher.start, *dispatcher.calls}
-    # Keep only the already-validated dispatcher and its immediate helpers.
-    # Caching full parsed stories for several games would retain millions of
-    # unrelated instructions; placement never reads those story instructions.
-    source = _PositionSource(document.source_sha256, document.syscall_names)
-    return source, rules, tuple(span for span in spans if span.start in needed)
+    return source, source.rules, source.spans
 
 
 @lru_cache(maxsize=256)

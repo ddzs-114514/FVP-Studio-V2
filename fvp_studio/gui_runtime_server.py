@@ -9,6 +9,7 @@ import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import socket
 from threading import BoundedSemaphore
 from urllib.parse import parse_qs, urlsplit
 
@@ -25,16 +26,50 @@ class GuiRuntimeServer(ThreadingHTTPServer):
         self.html = Path(html).resolve(strict=True)
         if self.html.suffix.casefold() != ".html" or not self.html.is_file():
             raise ValueError("GUI file must be an existing HTML file")
-        self.heavy_requests = BoundedSemaphore(2)
+        self.heavy_requests = BoundedSemaphore(4)
         super().__init__(address, GuiRuntimeHandler)
 
 
 class GuiRuntimeHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True
+
+    def setup(self):
+        super().setup()
+        try:
+            self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4 * 1024 * 1024)
+        except OSError:
+            pass
+
     def log_message(self, fmt, *args):
         # Do not log source resources, query strings, or local filesystem paths.
         print("GUI_RUNTIME_REQUEST", self.command, flush=True)
 
-    def _send(self, status, payload, mime, etag=None):
+    def _accepts_raw_image(self):
+        accept = self.headers.get("Accept", "")
+        return "application/x-fvp-image" in accept
+
+    def _if_none_match(self):
+        raw = self.headers.get("If-None-Match", "").strip()
+        if not raw:
+            return None
+        if raw.startswith("W/"):
+            raw = raw[2:].strip()
+        return raw.strip('"') or None
+
+    def _send_not_modified(self, etag, content_id=None):
+        self.send_response(304)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        if etag:
+            self.send_header("ETag", '"' + etag + '"')
+        if content_id:
+            self.send_header("X-FVP-Content-Id", content_id)
+        self.end_headers()
+
+    def _send(self, status, payload, mime, etag=None, content_id=None):
+        parts = getattr(payload, "parts", None)
         self.send_response(status)
         self.send_header("Content-Type", mime)
         self.send_header("Content-Length", str(len(payload)))
@@ -43,8 +78,15 @@ class GuiRuntimeHandler(BaseHTTPRequestHandler):
         self.send_header("Cross-Origin-Resource-Policy", "same-origin")
         if etag:
             self.send_header("ETag", '"' + etag + '"')
+        if content_id:
+            self.send_header("X-FVP-Content-Id", content_id)
         self.end_headers()
-        self.wfile.write(payload)
+        if parts is not None:
+            for part in parts:
+                if part:
+                    self.wfile.write(part)
+        else:
+            self.wfile.write(payload)
 
     def _json(self, value, status=200):
         self._send(status, json.dumps(value, ensure_ascii=False).encode("utf-8"),
@@ -133,6 +175,18 @@ class GuiRuntimeHandler(BaseHTTPRequestHandler):
                 if url.path.endswith(".png"):
                     required += ("payload_sha256",)
                 q = self._query(values, allowed, required)
+                inm = self._if_none_match()
+                if (url.path.endswith(".png") and inm and self._accepts_raw_image()
+                        and hasattr(self.server.runtime.graphics, "raw")):
+                    payload, digest, cid = self.server.runtime.graphics.raw(
+                        q["source"], q["category"], q["archive"], q["resource"],
+                        q.get("frame", 0), q["payload_sha256"], inm, revalidate_only=True)
+                    if payload is None:
+                        self._send_not_modified(digest, cid)
+                        return
+                    if payload is not False:
+                        self._send(200, payload, "application/x-fvp-image", digest, cid)
+                        return
                 if not self.server.heavy_requests.acquire(timeout=0.1):
                     raise GuiRuntimeError("busy", "正在读取素材，请稍后再选", 503)
                 try:
@@ -140,24 +194,54 @@ class GuiRuntimeHandler(BaseHTTPRequestHandler):
                         self._json(self.server.runtime.graphics.graphic(q["source"], q["category"],
                             q["archive"], q["resource"]))
                     else:
-                        payload, digest = self.server.runtime.graphics.png(q["source"], q["category"],
-                            q["archive"], q["resource"], q.get("frame", 0), q["payload_sha256"])
-                        self._send(200, payload, "image/png", digest)
+                        if self._accepts_raw_image() and hasattr(self.server.runtime.graphics, "raw"):
+                            payload, digest, cid = self.server.runtime.graphics.raw(
+                                q["source"], q["category"], q["archive"], q["resource"],
+                                q.get("frame", 0), q["payload_sha256"], inm)
+                            if payload is None:
+                                self._send_not_modified(digest, cid)
+                            else:
+                                self._send(200, payload, "application/x-fvp-image", digest, cid)
+                        else:
+                            payload, digest = self.server.runtime.graphics.png(q["source"], q["category"],
+                                q["archive"], q["resource"], q.get("frame", 0), q["payload_sha256"])
+                            self._send(200, payload, "image/png", digest)
                 finally:
                     self.server.heavy_requests.release()
             elif url.path in (API_ROOT + "portrait", API_ROOT + "portrait.png"):
                 allowed = ("source", "body") if url.path.endswith("portrait") else (
                     "source", "body", "expression", "body_sha256")
                 q = self._query(values, allowed, ("source", "body"))
+                inm = self._if_none_match()
+                if (url.path.endswith(".png") and inm and self._accepts_raw_image()
+                        and hasattr(self.server.runtime, "portrait_raw")):
+                    payload, digest, cid = self.server.runtime.portrait_raw(
+                        q["source"], q["body"], q.get("expression", 0),
+                        q.get("body_sha256"), inm, revalidate_only=True)
+                    if payload is None:
+                        self._send_not_modified(digest, cid)
+                        return
+                    if payload is not False:
+                        self._send(200, payload, "application/x-fvp-image", digest, cid)
+                        return
                 if not self.server.heavy_requests.acquire(timeout=0.1):
                     raise GuiRuntimeError("busy", "正在读取素材，请稍后再选", 503)
                 try:
                     if url.path.endswith("portrait"):
                         self._json(self.server.runtime.portrait(q["source"], q["body"]))
                     else:
-                        payload, digest = self.server.runtime.portrait_png(q["source"], q["body"],
-                            q.get("expression", 0), q.get("body_sha256"))
-                        self._send(200, payload, "image/png", digest)
+                        if self._accepts_raw_image() and hasattr(self.server.runtime, "portrait_raw"):
+                            payload, digest, cid = self.server.runtime.portrait_raw(
+                                q["source"], q["body"], q.get("expression", 0),
+                                q.get("body_sha256"), inm)
+                            if payload is None:
+                                self._send_not_modified(digest, cid)
+                            else:
+                                self._send(200, payload, "application/x-fvp-image", digest, cid)
+                        else:
+                            payload, digest = self.server.runtime.portrait_png(q["source"], q["body"],
+                                q.get("expression", 0), q.get("body_sha256"))
+                            self._send(200, payload, "image/png", digest)
                 finally:
                     self.server.heavy_requests.release()
             else:

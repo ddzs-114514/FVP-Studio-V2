@@ -64,6 +64,14 @@ class NativeCGOriginalResourceJournal(NativeCGOriginalGraphJournal):
                     or self.handoff.table['PartsLoad'] != (self.parts_id, 2)):
                 raise ValueError('原生 CG 表情资源快照不属于当前目标。')
 
+    def _reset_global_ids(self):
+        ids = super()._reset_global_ids()
+        for row in self.rgb_slots.values():
+            ids.extend((row['known'], *row['values']))
+        for row in self.parts_slots.values():
+            ids.extend((row['resource'], row['known']))
+        return ids
+
     def _prepare_recorders(self, base):
         code, report = super()._prepare_recorders(base,
             tint_flags={graph: row['known'] for graph, row in self.rgb_slots.items()})

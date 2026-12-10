@@ -585,10 +585,22 @@ class NativePortraitLoading:
         self._check(document)
         self._require_revealed()
         compiled = self.catalog.compile_bound_lifecycle(document, self.assignments)
+        hidden_actors = []
+        if self.reveal_after_geometry and self._active:
+            # Hide each live actor's currently active buffer before native
+            # clear+apply. NativePortraitScene.finish() joins authored motions
+            # first, so explicit exit animations finish before this hide, while
+            # native apply cannot visibly snap/slide the unpositioned carrier.
+            for actor_id, state in self._active.items():
+                self.code.extend(self._draw(state["slot"], False))
+                hidden_actors.append(actor_id)
         self.code.extend(compiled["clear"])
         self._active.clear()
-        self.clears.append(dict(actor_ids=list(self.assignments), scope="whole_allocated_scene",
-                               native_lifecycle=compiled["report"]))
+        record = dict(actor_ids=list(self.assignments), scope="whole_allocated_scene",
+                      native_lifecycle=compiled["report"])
+        if hidden_actors:
+            record["hidden_before_cleanup_actor_ids"] = hidden_actors
+        self.clears.append(record)
         self._state_revision += 1
         return compiled
 
@@ -614,4 +626,3 @@ def analysis_encoding(document):
     # Resource strings are read from the analysis/native carrier, even when the
     # translated runtime script uses a different encoding for dialogue.
     return document.encoding
-

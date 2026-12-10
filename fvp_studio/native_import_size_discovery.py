@@ -10,14 +10,18 @@ from __future__ import annotations
 from .engine_patterns import engine_pattern
 
 
-from dataclasses import dataclass
+from collections import OrderedDict
+from copy import deepcopy
+from bisect import bisect_left
+from dataclasses import dataclass, replace
+from threading import Lock
 import hashlib
 import json
 from pathlib import Path
 import re
 import struct
 
-from .hcb import parse_bytes
+from .hcb import HcbDocument, parse_bytes, scan_code_layout
 from .native_portrait_acceptance import _function_spans, _integer_value
 
 SCHEMA = "fvp-native-import-size-discovery/1"
@@ -207,8 +211,9 @@ def _suffixes(doc, body):
     return result
 
 
-def extract_hcb_size_rules(document):
-    spans = _function_spans(document)
+def extract_hcb_size_rules(document, *, spans=None):
+    if spans is None:
+        spans = _function_spans(document)
     candidates = [span for span in spans
                   if {"GraphLoad", "PartsLoad", "PrimSetZ"}
                   <= set(span.syscalls)
@@ -457,15 +462,91 @@ def native_size_signature(proof):
     }
 
 
+@dataclass(frozen=True)
+class _RuleSource:
+    source_sha256: str
+    game_mode: int
+    syscall_names: dict
+    rules: dict
+    spans: tuple
+
+
+# Keep two immutable script buffers as exact keys, never whole parsed stories.
+_rule_sources = OrderedDict()
+_rule_lock = Lock()
+
+
+def remember_rule_source(document, spans):
+    rules = extract_hcb_size_rules(document, spans=spans)
+    dispatcher = next(s for s in spans if s.start == rules["dispatcher"])
+    needed = {dispatcher.start, *dispatcher.calls}
+    source = _RuleSource(document.source_sha256, document.header.game_mode,
+                         document.syscall_names, rules,
+                         tuple(s for s in spans if s.start in needed))
+    with _rule_lock:
+        key = document.original_bytes
+        _rule_sources[key] = source
+        _rule_sources.move_to_end(key)
+        if len(_rule_sources) > 2:
+            _rule_sources.popitem(last=False)
+    return source
+
+
+def _size_functions(raw):
+    """Decode the candidate dispatchers and their complete direct-call closure.
+
+    Use instruction boundaries, never raw opcode matches inside dialogue strings.
+    Keep the full source and actual function ends for the existing proof checks.
+    """
+    layout = scan_code_layout(raw, encoding="shift_jis")
+    if layout is None:
+        document = parse_bytes(raw, encoding="shift_jis")
+        return document, _function_spans(document)
+    document = HcbDocument(None, layout.encoding, layout.header, [], raw, layout.warnings())
+    names = document.syscall_names
+    ends = dict(layout.functions)
+    pending = []
+    sites = layout.syscall_sites
+    for start, end in layout.functions:
+        first, last = bisect_left(sites, start), bisect_left(sites, end)
+        if last - first < 3:
+            continue
+        used = {names.get(struct.unpack_from("<H", raw, pos + 1)[0]) for pos in sites[first:last]}
+        if {"GraphLoad", "PartsLoad", "PrimSetZ"} <= used:
+            pending.append(start)
+    selected = set()
+    sites = layout.call_sites
+    while pending:
+        start = pending.pop()
+        if start in selected or start not in ends:
+            continue  # extract_hcb_size_rules rejects missing targets on the chosen path
+        selected.add(start)
+        for pos in sites[bisect_left(sites, start):bisect_left(sites, ends[start])]:
+            pending.append(struct.unpack_from("<I", raw, pos + 1)[0])
+    for start in sorted(selected):
+        document.instructions.extend(layout.decode(start, ends[start]))
+    spans = tuple(replace(span, end=ends[span.start]) for span in _function_spans(document))
+    return document, spans
+
+
+def hcb_rule_source(raw):
+    with _rule_lock:
+        source = _rule_sources.get(raw)
+        if source is not None:
+            _rule_sources.move_to_end(raw)
+            return source
+    return remember_rule_source(*_size_functions(raw))
+
+
 def _resolve_script_size(script, executables):
-    document = parse_bytes(script.read_bytes(), encoding="shift_jis")
-    proof = extract_hcb_size_rules(document)
+    source = hcb_rule_source(script.read_bytes())
+    proof = deepcopy(source.rules)
     if not proof["forms"] and not proof["implicit_engine_rs_required"]:
         raise NativeSizeDiscoveryError("没有完整的原生大小分支")
     matches = []
     for executable, raw in executables:
         try:
-            viewport = _exe_size_evidence(raw, document.header.game_mode, proof)
+            viewport = _exe_size_evidence(raw, source.game_mode, proof)
         except NativeSizeDiscoveryError:
             continue
         matches.append((executable, viewport))

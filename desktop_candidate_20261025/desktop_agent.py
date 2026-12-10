@@ -14,7 +14,8 @@ import desktop_structure as ST
 
 MAX_REQUEST = 4 * 1024 * 1024
 COMMANDS = ('state', 'project.open', 'project.read', 'scene.read', 'select', 'line.edit',
-            'scene.apply', 'chapter.add', 'scene.add', 'undo', 'redo', 'save_as', 'save')
+            'beat.duplicate', 'beat.move', 'beats.delete', 'scene.apply', 'chapter.add', 'scene.add', 'undo', 'redo', 'save_as',
+            'save', 'hcb.import', 'hcb.options', 'hcb.recast', 'hcb.export')
 
 
 def directory():
@@ -141,6 +142,23 @@ class DesktopAgent(QObject):
                 raise ValueError('窗口状态已变化，请重新读取 state')
             if st['draft'] or st['modal'] or st['playing']:
                 raise ValueError('请先处理未提交的草稿、对话框或进行中的试演')
+        if cmd == 'hcb.import':
+            from desktop_original import _load_range, _run
+            path = Path(req.get('path', ''))
+            first, last = req.get('first'), req.get('last')
+            if st['dirty']:
+                raise ValueError('请先保存当前工程的修改')
+            if (not path.is_absolute() or not path.is_file()
+                    or not (path.suffix.lower() == '.hcb' or path.name.lower() == 'patch.dat')
+                    or type(first) is not int or type(last) is not int or not 0 < first <= last):
+                raise ValueError('请提供原作脚本或 patch.dat 绝对路径和正确的起止句号')
+            with self.noninteractive():
+                loaded = _run(w, '正在导入原作选段…', lambda: _load_range(path, first, last))
+                if not w.accept_hcb(loaded, path):
+                    raise ValueError(w.st_msg.text())
+            origin = w.P.data['originalHcb']
+            return dict(state=self.state(), gaps=origin.get('unmappedReport', []),
+                        warnings=origin.get('openingWarnings', []), partial=bool(origin.get('partialImport')))
         if cmd == 'project.open':
             if st['dirty']:
                 raise ValueError('请先保存当前工程的修改')
@@ -153,6 +171,25 @@ class DesktopAgent(QObject):
             return dict(state=self.state())
         if not w.P:
             raise ValueError('窗口尚未打开工程')
+        if cmd.startswith('hcb.'):
+            from desktop_original import _run, export_to
+            from fvp_studio.original_recast import options
+            with self.noninteractive():
+                if cmd == 'hcb.options':
+                    result = _run(w, '正在读取原作立绘…', lambda: options(w.P.data))
+                    return dict(state=self.state(), options=result, plan=w.P.data.get('originalRecast', {}))
+                if cmd == 'hcb.recast':
+                    from desktop_recast import commit_plan
+                    plan = req.get('plan')
+                    if not isinstance(plan, dict):
+                        raise ValueError('请提供角色对应表 plan')
+                    commit_plan(w, plan)
+                    if w.P.data.get('originalRecast', {}) != plan:
+                        raise ValueError(w.st_msg.text() or '未应用角色替换')
+                    return dict(state=self.state())
+                folder = Path(req.get('folder', ''))
+                output = _run(w, '正在导出完整 HCB…', lambda: export_to(w.P.data, folder))
+                return dict(state=self.state(), files=output.splitlines())
         if cmd == 'project.read':
             return dict(state=st, project=w.P.data)
         sid = req.get('scene', w.scene_id)
@@ -185,6 +222,21 @@ class DesktopAgent(QObject):
                 raise ValueError(why)
             if changed:
                 w._after_edit(bid)
+        elif cmd in ('beat.duplicate', 'beat.move'):
+            op = 'dup' if cmd == 'beat.duplicate' else req.get('direction')
+            if cmd == 'beat.move' and op not in ('up', 'down'):
+                raise ValueError('direction 请用 up 或 down')
+            if not isinstance(bid, str) or w.P.beat(sc, bid) is None:
+                raise ValueError('节拍不存在')
+            with self.noninteractive():
+                if not w.beat_op(op, bid):
+                    raise ValueError(w.st_msg.text() or '节拍操作未完成')
+        elif cmd == 'beats.delete':
+            from desktop_beat_cut import commit_cut
+            ids = req.get('ids')
+            with self.noninteractive():
+                if not commit_cut(w, ids, raise_on_error=True):
+                    raise ValueError(w.session.refused or w.st_msg.text() or '没有删除节拍')
         elif cmd == 'scene.apply':
             candidate = req.get('value')
             if not isinstance(candidate, dict) or candidate.get('id') != sid:

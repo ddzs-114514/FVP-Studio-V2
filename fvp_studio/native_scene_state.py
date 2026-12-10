@@ -6,7 +6,7 @@ and presentation are deliberately NOT prerequisites for this restoration.
 """
 from copy import deepcopy
 
-from .hoshimemo_scene_hook import HOSHIMEMO_SCENE_HOOK_ABI, _arguments, _call, _push_global, _pop_global
+from .hoshimemo_scene_hook import HOSHIMEMO_SCENE_HOOK_ABI, _arguments, _call, _push_global, _pop_global, _syscall
 from .native_background_layers import NativeBackgroundLayers
 from .native_cg_motion_quiescence import CHANNELS
 from .native_cg_motion_stop_binding import NativeCGMotionStopBinding
@@ -26,7 +26,7 @@ SCHEMA = "fvp-native-scene-state/1"
 
 
 class NativeSceneState:
-    def __init__(self, target, *, image_ed_slot=None):
+    def __init__(self, target, *, image_ed_slot=None, authored_portraits=False):
         self.target, self.context = target, target.context
         self.source, self.analysis = self.context.document, self.context.analysis_document
         executable = (target.root / target.executable).read_bytes()
@@ -35,8 +35,11 @@ class NativeSceneState:
         self.thread_slots = NativeCGThreadSlots(self.context, self.thread_handoff)
         self.native_groups = NativeCGPrimitiveGroups(executable)
         self.layers = NativeBackgroundLayers(self.context)
+        fast_portrait_entry = (authored_portraits and image_ed_slot is None
+            and self.analysis.source_sha256 == HOSHIMEMO_SCENE_HOOK_ABI.clean_source_sha256)
         self.catalog = NativePortraitSlots(self.source, self.analysis, target.discovery,
-            with_handle_flow=True, runtime_context=self.context)
+            with_handle_flow=True, runtime_context=self.context,
+            fast_portrait_entry=fast_portrait_entry)
         primitives = {r['primitive'] for r in self.layers.layers.values()}
         graphs = {r['graph'] for r in self.layers.layers.values()}
         parts = set()
@@ -45,11 +48,14 @@ class NativeSceneState:
             primitives.update(handles['primitive_ids'])
             graphs.update(handles['graph_ids'])
             parts.update(handles['parts_ids'])
-        self.ed_slot8_clear = b''
-        self.ed_slot8_range = None
-        self.ed_slot8_buffers = []
+        self.has_image_ed = image_ed_slot is not None
+        self.slot8_clear = b''
+        self.slot8_range = None
+        self.lookout_light_range = None
+        self.slot8_buffers = []
+        self.slot8_immediate_apply_used = False
         extra_globals = set()
-        if (image_ed_slot is not None
+        if ((self.has_image_ed or authored_portraits)
                 and self.analysis.source_sha256 == HOSHIMEMO_SCENE_HOOK_ABI.clean_source_sha256
                 and all(slot.selector != 8 for slot in self.catalog.slots)):
             # The lookout scene uses the original childhood Yume registration
@@ -58,13 +64,22 @@ class NativeSceneState:
             dispatcher = target.discovery['profile_seed']['native_symbols']['portrait_dispatcher']
             handles, _ = extract_dispatcher_handles(self.source, self.analysis, dispatcher,
                 selector=8, primitive_ids=(114, 115), action_code=10, outfit_code=9)
-            clear = (_arguments([8, None]) + _call(self.catalog.clear_target)
-                     + _arguments([1000, None, None]) + _call(self.catalog.apply_target))
+            clear_prefix = _arguments([8, None]) + _call(self.catalog.clear_target)
+            timed_clear = clear_prefix + _arguments([1000, None, None]) + _call(self.catalog.apply_target)
             start = 0x9B15A
-            if any(doc.original_bytes[start:start+len(clear)] != clear for doc in (self.source, self.analysis)):
+            if any(doc.original_bytes[start:start+len(timed_clear)] != timed_clear for doc in (self.source, self.analysis)):
                 raise ValueError('当前目标与原作展望台 8 号角色退场调用不一致。')
-            self.ed_slot8_clear = clear
-            self.ed_slot8_buffers = handles['buffers']
+            entry_contract = getattr(self.catalog, '_entry_batch_contract', None)
+            if (not self.has_image_ed and entry_contract
+                    and entry_contract.get('immediate_apply_supported')
+                    and entry_contract.get('immediate_apply_bytes')):
+                # Ordinary authored-portrait entry uses the target's verified
+                # 1ms non-waiting apply; ED keeps its existing 1000ms exit.
+                self.slot8_clear = clear_prefix + entry_contract['immediate_apply_bytes']
+                self.slot8_immediate_apply_used = True
+            else:
+                self.slot8_clear = timed_clear
+            self.slot8_buffers = handles['buffers']
             primitives.update(handles['primitive_ids'])
             graphs.update(handles['graph_ids'])
             parts.update(handles['parts_ids'])
@@ -114,15 +129,31 @@ class NativeSceneState:
         self.thread_image_report = None
         self.check_unchanged()
 
-    def start(self, output):
+    def start(self, output, *, stage_hook=None):
         if self.output is not None or not isinstance(output, bytearray) or output != b'\x01\0\0':
             raise ValueError("普通场景状态恢复需要尚未使用的独立原生函数入口。")
         self.output = output
         output.extend(self.snapshot['snapshot'])
-        if self.ed_slot8_clear:
+        if (stage_hook == 0x9B27A
+                and self.analysis.source_sha256 == HOSHIMEMO_SCENE_HOOK_ABI.clean_source_sha256):
+            # The lookout calls the EF_e08_B routine with (1, nil, 1).
+            # Hide its sprite only. The paired scene restores the full
+            # primitive table before the original callbacks resume.
+            for lo, hi in ((0x9B0E4, 0x9B0EE), (0x98B95, 0x98CBB)):
+                if self.source.original_bytes[lo:hi] != self.analysis.original_bytes[lo:hi]:
+                    raise ValueError('当前脚本的展望台光影调用与原作不同。')
+            draw, arity = self.thread_handoff.table['PrimSetDraw']
+            if arity != 2:
+                raise ValueError('展望台光影的显示操作未配对。')
             start = len(output)
-            output.extend(self.ed_slot8_clear)
-            self.ed_slot8_range = [start, len(output)]
+            # Hoshi's draw flag is an integer: its original hide calls use
+            # push_i8 0; nil is a distinct VM value.
+            output.extend(_arguments([493, 0]) + _syscall(draw))
+            self.lookout_light_range = [start, len(output)]
+        if self.slot8_clear:
+            start = len(output)
+            output.extend(self.slot8_clear)
+            self.slot8_range = [start, len(output)]
 
     def bind_camera(self, camera):
         from .native_scene_dialogue_guard import NativeSceneDialogueGuard
@@ -197,7 +228,11 @@ class NativeSceneState:
     def report(self):
         return dict(schema=SCHEMA, cg_loading_required=False, cg_events_added=False,
             actorless_ed_portrait_clear_range=self.ed_entry_clear_range,
-            ed_slot8_clear_range=self.ed_slot8_range, ed_slot8_buffers=self.ed_slot8_buffers,
+            lookout_light_hide_range=self.lookout_light_range,
+            inherited_slot8_clear_range=self.slot8_range, inherited_slot8_buffers=self.slot8_buffers,
+            inherited_slot8_immediate_apply_used=self.slot8_immediate_apply_used,
+            ed_slot8_clear_range=self.slot8_range if self.has_image_ed else None,
+            ed_slot8_buffers=self.slot8_buffers if self.has_image_ed else [],
             owned_primitives=list(self.primitives), resource_graphs=list(self.graphs),
             original_resource_journal=self.original_graph_journal.report(),
             original_scene_globals=deepcopy(self.snapshot['report']),

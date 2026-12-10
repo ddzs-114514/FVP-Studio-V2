@@ -9,15 +9,16 @@
 """
 from __future__ import annotations
 
-from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QFontMetrics, QLinearGradient, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QMenu, QScrollArea, QSizePolicy, QToolTip, QWidget
 
 import desktop_model as M
 import desktop_operation_reasons as OR
+from desktop_beat_cut import original_tag
 from desktop_actions import fill_add_menu, swap_brief
 from desktop_transition_authoring import INSERT_METHODS
-from desktop_theme import C, CrystalButton, PanelFrame, draw_diamond, draw_l_corners, make_label, qc, ui_font
+from desktop_theme import C, CrystalButton, PanelFrame, draw_caps, draw_diamond, draw_l_corners, make_label, qc, ui_font
 
 NO_PROJECT_REASON = '先打开工程'
 OTHER_BEATS = (('intro', '文字引言'), ('movie', 'OP 影片'), ('ed', '图片字幕 ED'), ('choice', '选项（分支）'))
@@ -27,7 +28,7 @@ EDIT_HINT = ('「＋台词」加在旁边写明的位置；右键时间轴上的
              '（换装只列这个角色已登记的立绘；同一拍已有同种动作时选中它，不加第二个）。CG 色块：右栏改「转场」。\n'
              '右键这些动作的色块：移到上一节拍 / 移到下一节拍 / 复制 / 删除；选中后时间轴有焦点时按 Delete 也是删除')
 PLAY_REASON = ('试演 · 单场景 · 二维近似：按「播放」才放音乐 / 音效 / 配音（「声音」可关）；到选项菜单、文字引言、OP 影片、图片字幕 ED、'
-               '持续运动、背景模糊时停下说明；不自动进入下一场景')
+               '持续运动、背景模糊时停下说明；「连播」关着时不自动进入下一场景')
 
 
 class TimelineCanvas(QWidget):
@@ -59,6 +60,11 @@ class TimelineCanvas(QWidget):
         self.sel_beat = self.sel_action = None
         self._msg = '尚未打开工程'
         self._cols, self._tracks, self._chips, self._empty = [], [], [], set()
+        self._content_w = self._content_h = 0
+        self._f11 = ui_font(11)
+        self._f12b = ui_font(12, bold=True)
+        self._fm11 = QFontMetrics(self._f11)
+        self._fm12b = QFontMetrics(self._f12b)
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         scroll.horizontalScrollBar().valueChanged.connect(self.update)
@@ -68,6 +74,7 @@ class TimelineCanvas(QWidget):
         self.P = self.sc = self.T = None
         self._msg = text
         self._cols, self._tracks, self._chips = [], [], []
+        self._content_w = self._content_h = 0
         self._resize(0, 0)
         self.update()
 
@@ -112,17 +119,47 @@ class TimelineCanvas(QWidget):
         x, self._cols = self.LABEL_W + 6, []
         for B in T.beats:
             w = M.clamp(60 + B.dur * .016, 100, 240)
+            if any(M.is_obj(a) and a.get('type') == 'move' and M.move_segments(a) is not None for a in B.b.get('actions') or ()):
+                w = max(w, 196)
+            if B.b.get('originalLine'):
+                counts = {'stage': 1} if B.b['kind'] == 'transition' else {}
+                for a in B.b['actions']:
+                    track = a['type'] if a['target'] == 'audio' else a['target']
+                    counts[track] = counts.get(track, 0) + 1
+                w = max(w, 90 * max(counts.values(), default=1))
             self._cols.append((B, x, w))
             x += w + 2
         self._chips, used = [], set()
         rows = {t['key']: t for t in self._tracks}
+        calendar = sc['setup'].get('originalCalendar')
         for B, x, w in self._cols:
             b = B.b
+            calendar = b.get('originalCalendar', calendar)
             cells = {}
 
-            def put(track, text, color, action_id=None, tip='', frac=0.0, muted=False):
-                cells.setdefault(track, []).append((text, color, action_id, tip or text, frac, muted))
+            def put(track, text, color, action_id=None, tip='', frac=0.0, muted=False, seg_cuts=()):
+                if track == 'line' and calendar:
+                    parts = []
+                    if calendar.get('month') and calendar.get('day'):
+                        parts.append(f"{calendar['month']} 月 {calendar['day']} 日")
+                    period = calendar.get('period')
+                    if period is not None:
+                        parts.append(f'时段 {period}')
+                    if parts:
+                        tip = (tip or text) + '\n原作时间 · ' + ' · '.join(parts)
+                if track == 'line' and b.get('originalAsyncFade'):
+                    tip = (tip or text) + f"\n同步溶解 {b['originalAsyncFade']} ms"
+                if track == 'line' and b.get('originalUnmapped'):
+                    missing = set(b['originalUnmapped'])
+                    refs = [f"0x{c['offset']:X} → 0x{c['target']:X}" for c in b['originalCalls']
+                            if c['offset'] in missing]
+                    tip = (tip or text) + '\n以下原作演出尚未预览\n' + '\n'.join(refs)
+                    text = '⚠ ' + text
+                cells.setdefault(track, []).append((text, color, action_id, tip or text, frac, muted, seg_cuts))
             kind = b['kind']
+            mask = sc.get('hiddenPortrait')
+            if mask and mask['first'] <= b.get('originalLine', -1) <= mask['last']:
+                put('actor:' + mask['actor'], '区间隐藏', C['transition'])
             if kind == 'line':
                 put('line', P.beat_brief(b), P.speaker_color(b['speaker']))
                 if b.get('voice'):
@@ -133,7 +170,10 @@ class TimelineCanvas(QWidget):
                 put('line', '（转场）', C['beat'], muted=True)
                 put('stage', P.beat_brief(b).replace(' ms', 'ms'), C['transition'])
             elif kind == 'wait':
-                put('line', '（等待动作完成）', C['beat'], muted=True)
+                label = ('（已跳过对白）' if b.get('skippedDialogue') else
+                         f'（等待 {M.fmt_val(b["dur"])}ms）' if M.is_num(b.get('dur')) and b['dur'] > 0 else
+                         '（等待动作完成）')
+                put('line', label, C['beat'], muted=True)
             else:
                 text = P.beat_brief(b)
                 if kind == 'choice' and not M.is_track_choice(b) and b.get('options'):
@@ -151,17 +191,32 @@ class TimelineCanvas(QWidget):
                 else:
                     track = 'actor:' + t
                     color = rows[track]['color'] if track in rows else C['beat']
-                frac = min(1.0, (a.get('dur') or 0) / B.dur) if B.dur else 0
+                duration = M.act_dur(b, a)
+                if duration and not a.get('dur') and ty in ('swap', 'expr'):
+                    a = dict(a, dur=duration)
+                frac = min(1.0, duration / B.dur) if B.dur else 0
                 # 换装同现行 Studio 的时间轴：写出开始表情与直接切换 / 渐变
-                text = swap_brief(P, a) if ty == 'swap' and M.is_obj(a.get('p')) else P.action_brief(sc, a)
+                text = swap_brief(P, a) if ty == 'swap' and M.is_obj(a.get('p')) else P.action_brief(sc, a, b)
+                seg_cuts = ()
+                segs = M.move_segments(a) if ty == 'move' else None
+                if segs is not None and len(segs) > 1 and duration > 0:
+                    cuts, acc = [], 0.0
+                    for s in segs[:-1]:
+                        acc += float(s['dur']) if M.is_obj(s) and M.is_num(s.get('dur')) and s['dur'] > 0 else 0.0
+                        f_cut = acc / duration
+                        if 0.0 < f_cut < 1.0:
+                            cuts.append(f_cut)
+                    seg_cuts = tuple(cuts)
                 if t == 'audio':
                     tip = f'{M.AU_KIND[ty]}：{text}（{M.AU_OP.get(a["p"].get("op"), "")}；不试听、不播放）'
+                elif segs is not None:
+                    tip = f'{P.target_name(sc, t)}：{M.move_segments_tip(segs, duration)}'
                 else:
                     tip = f'{P.target_name(sc, t)}：{text}'
                     if ty == 'swap' and M.is_obj(a.get('p')):
                         tip += ' · ' + {'keep': 'KEEP（保持当前画素缩放倍率）', 'source': 'SOURCE（新身体的原尺寸）'}.get(
                             a['p'].get('policy'), M.fmt_val(a['p'].get('policy')))
-                put(track, text, color, a['id'], tip, frac)
+                put(track, text, color, a['id'], tip, frac, seg_cuts=seg_cuts)
             for track, items in cells.items():
                 if track not in rows:
                     continue
@@ -169,12 +224,13 @@ class TimelineCanvas(QWidget):
                 row = rows[track]
                 n = len(items)
                 cw = (w - 4) / n
-                for i, (text, color, aid, tip, frac, muted) in enumerate(items):
+                for i, (text, color, aid, tip, frac, muted, seg_cuts) in enumerate(items):
                     r = QRectF(x + 2 + i * cw, row['y'] + 2, cw - 2, row['h'] - 4)
                     self._chips.append({'rect': r, 'beat': b['id'], 'action': aid, 'text': text, 'tip': tip,
-                                        'color': color, 'frac': frac, 'muted': muted})
+                                        'color': color, 'frac': frac, 'muted': muted, 'seg_cuts': seg_cuts})
         self._empty = {t['key'] for t in self._tracks if t['key'] not in used and t['key'] != 'gap'}
-        self._resize(int(x + 24), int(total_h))
+        self._content_w, self._content_h = int(x + 24), int(total_h)
+        self._resize(self._content_w, self._content_h)
 
     # ---- 绘制
     def paintEvent(self, e):
@@ -187,30 +243,41 @@ class TimelineCanvas(QWidget):
             vw = self._scroll.viewport().width()
             p.drawText(QRectF(x0, 0, vw, max(60, self._scroll.viewport().height())), Qt.AlignmentFlag.AlignCenter, self._msg)
             return
-        W = self.width()
-        # 轨道底色
+        er = e.rect()
+        draw_l = max(0, er.left())
+        draw_r = min(self.width(), er.right() + 1)
+        draw_w = max(0, draw_r - draw_l)
+        vis_l = max(draw_l - 2, x0 + self.LABEL_W)
+        vis_r = draw_r + 2
+        H = self.height()
+        # 轨道底色（只画可见脏区）
         for i, t in enumerate(self._tracks):
             if t['key'] == 'gap':
                 cy = t['y'] + t['h'] / 2
                 p.setPen(QPen(qc(C['btn_line'], .7), 1))
-                p.drawLine(QPointF(0, cy - 1.5), QPointF(W, cy - 1.5))
-                p.drawLine(QPointF(0, cy + 1.5), QPointF(W, cy + 1.5))
+                p.drawLine(QPointF(draw_l, cy - 1.5), QPointF(draw_r, cy - 1.5))
+                p.drawLine(QPointF(draw_l, cy + 1.5), QPointF(draw_r, cy + 1.5))
                 continue
             if i % 2 == 0:
-                p.fillRect(QRectF(0, t['y'], W, t['h']), QColor(255, 255, 255, 7))
-            p.fillRect(QRectF(0, t['y'] + t['h'] - 1, W, 1), QColor(174, 214, 223, 22))
-        # 节拍列：抬头 + 选中列
-        fm_head = QFontMetrics(ui_font(11))
+                p.fillRect(QRectF(draw_l, t['y'], draw_w, t['h']), QColor(255, 255, 255, 7))
+            p.fillRect(QRectF(draw_l, t['y'] + t['h'] - 1, draw_w, 1), QColor(174, 214, 223, 22))
+        # 节拍列：抬头 + 选中列（只画水平可见列）
+        f11, f12b = self._f11, self._f12b
+        fm_head, fm12b = self._fm11, self._fm12b
+        R = self.RULER_H
         for B, x, w in self._cols:
+            if x + w + 1 < vis_l:
+                continue
+            if x > vis_r:
+                break
             sel = B.b['id'] == self.sel_beat
-            col = QRectF(x, 0, w, self.height())
+            col = QRectF(x, 0, w, H)
             if sel:
-                g = QLinearGradient(0, 0, 0, self.height())
+                g = QLinearGradient(0, 0, 0, H)
                 g.setColorAt(0, qc(C['active'], .30))
                 g.setColorAt(1, qc(C['active'], .08))
                 p.fillRect(col, g)
-            p.fillRect(QRectF(x + w, 0, 1, self.height()), QColor(174, 214, 223, 30))
-            R = self.RULER_H
+            p.fillRect(QRectF(x + w, 0, 1, H), QColor(174, 214, 223, 30))
             # 时间尺：每秒一个刻度（列宽按估算时长缩放，刻度在列内线性分布）
             p.fillRect(QRectF(x, 0, w, R), QColor(8, 22, 28, 150))
             s = int(B.start // 1000) + 1
@@ -218,20 +285,32 @@ class TimelineCanvas(QWidget):
                 tx = x + (s * 1000 - B.start) / B.dur * w
                 p.fillRect(QRectF(tx, R - 5, 1, 5), qc(C['btn_line'], .55))
                 s += 1
+            # 原作拍：抬头上沿右侧小标（原句号 / 衔接；有未还原演出时用警示色），不加轨道
+            tag = original_tag(B.b) if self.P.data.get('originalHcb') else None
+            tag_w = 0
+            if tag:
+                tag_text = ('⚠ ' if tag[3] else '') + tag[0]
+                p.setFont(f11)
+                tag_w = min(fm_head.horizontalAdvance(tag_text) + 4, int(w * .6))
+                p.setPen(qc(C['warn'] if tag[3] else C['key']))
+                p.drawText(QRectF(x + w - 4 - tag_w, R + 3, tag_w, 15),
+                           Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
+                           fm_head.elidedText(tag_text, Qt.TextElideMode.ElideRight, tag_w))
             if B.cb is not None:
                 depth_col = qc(C['transition'], .35 + .15 * min(B.d, 3))
                 p.fillRect(QRectF(x, R, w, 3), depth_col)
                 opt = B.cb['options'][B.k]
-                p.setFont(ui_font(11))
+                p.setFont(f11)
                 p.setPen(qc(C['transition']))
-                p.drawText(QRectF(x + 5, R + 3, w - 8, 15), Qt.AlignmentFlag.AlignVCenter,
-                           fm_head.elidedText(f'{"›" * B.d} 选项 {B.k + 1}「{opt.get("label", "")}」', Qt.TextElideMode.ElideRight, int(w - 8)))
+                room = max(0, w - 8 - (tag_w + 6 if tag_w else 0))
+                p.drawText(QRectF(x + 5, R + 3, room, 15), Qt.AlignmentFlag.AlignVCenter,
+                           fm_head.elidedText(f'{"›" * B.d} 选项 {B.k + 1}「{opt.get("label", "")}」', Qt.TextElideMode.ElideRight, int(room)))
             num = B.lab if B.cb is None else f'第 {B.j + 1} 拍'
-            p.setFont(ui_font(12, bold=True))
+            p.setFont(f12b)
             p.setPen(qc('#ffffff' if sel else '#d8eef2'))
             p.drawText(QRectF(x + 5, R + 18, w - 8, 20), Qt.AlignmentFlag.AlignVCenter, num)
-            nw = QFontMetrics(ui_font(12, bold=True)).horizontalAdvance(num)
-            p.setFont(ui_font(11))
+            nw = fm12b.horizontalAdvance(num)
+            p.setFont(f11)
             p.setPen(qc(C['text_dim']))
             kind = M.BEAT_KIND.get(B.b['kind'], '') if B.b['kind'] != 'line' else '台词'
             p.drawText(QRectF(x + 10 + nw, R + 18, w - nw - 14, 20), Qt.AlignmentFlag.AlignVCenter,
@@ -240,24 +319,30 @@ class TimelineCanvas(QWidget):
             if sel:
                 p.setPen(QPen(qc(C['white'], .9), 1))
                 p.drawLine(QPointF(x, R + .5), QPointF(x + w, R + .5))
-                draw_l_corners(p, QRectF(x + 1, R + 1, w - 2, self.height() - R - 3), size=9)
-        p.fillRect(QRectF(0, self.RULER_H - 1, W, 1), QColor(174, 214, 223, 60))
-        p.fillRect(QRectF(0, self.HEAD_H - 1, W, 1), QColor(174, 214, 223, 70))
-        # 动作块
-        f = ui_font(11)
-        fm = QFontMetrics(f)
-        p.setFont(f)
+                draw_l_corners(p, QRectF(x + 1, R + 1, w - 2, H - R - 3), size=9)
+        p.fillRect(QRectF(draw_l, self.RULER_H - 1, draw_w, 1), QColor(174, 214, 223, 60))
+        p.fillRect(QRectF(draw_l, self.HEAD_H - 1, draw_w, 1), QColor(174, 214, 223, 70))
+        # 动作块（只画水平可见块）
+        p.setFont(f11)
         for c in self._chips:
-            r, color = c['rect'], c['color']
+            r = c['rect']
+            if r.right() < vis_l or r.left() > vis_r:
+                continue
+            color = c['color']
             if c['muted']:
                 p.setPen(qc(C['text_dim']))
                 p.drawText(r.adjusted(5, 0, -2, 0), Qt.AlignmentFlag.AlignVCenter,
-                           fm.elidedText(c['text'], Qt.TextElideMode.ElideRight, int(r.width() - 7)))
+                           fm_head.elidedText(c['text'], Qt.TextElideMode.ElideRight, int(r.width() - 7)))
                 continue
             p.fillRect(r, qc(color, .2))
             p.fillRect(QRectF(r.left(), r.top(), 3, r.height()), qc(color, .95))
             if c['frac'] > 0:
-                p.fillRect(QRectF(r.left() + 3, r.bottom() - 2, (r.width() - 3) * c['frac'], 2), qc(color, .85))
+                bar_w = (r.width() - 3) * c['frac']
+                p.fillRect(QRectF(r.left() + 3, r.bottom() - 2, bar_w, 2), qc(color, .85))
+                for cut in c.get('seg_cuts') or ():
+                    cx = r.left() + 3 + bar_w * cut
+                    p.fillRect(QRectF(cx, r.top() + 2, 1, r.height() - 4), qc(color, .32))
+                    p.fillRect(QRectF(cx - .5, r.bottom() - 3, 1.5, 3), QColor(12, 26, 32, 220))
             chosen = c['action'] and c['action'] == self.sel_action
             if chosen:
                 p.setPen(QPen(QColor('#ffffff'), 1.4))
@@ -265,12 +350,12 @@ class TimelineCanvas(QWidget):
                 p.drawRect(r.adjusted(.5, .5, -.5, -.5))
             p.setPen(qc('#ffffff' if chosen else '#eef9fc'))
             p.drawText(r.adjusted(7, 0, -3, 0), Qt.AlignmentFlag.AlignVCenter,
-                       fm.elidedText(c['text'], Qt.TextElideMode.ElideRight, int(r.width() - 10)))
+                       fm_head.elidedText(c['text'], Qt.TextElideMode.ElideRight, int(r.width() - 10)))
         # 固定的轨道名一栏（跟随横向滚动）
-        lab = QRectF(x0, 0, self.LABEL_W, self.height())
+        lab = QRectF(x0, 0, self.LABEL_W, H)
         p.fillRect(lab, QColor('#1b2c32'))
-        p.fillRect(QRectF(x0 + self.LABEL_W - 1, 0, 1, self.height()), qc(C['btn_line'], .45))
-        p.setFont(ui_font(11))
+        p.fillRect(QRectF(x0 + self.LABEL_W - 1, 0, 1, H), qc(C['btn_line'], .45))
+        p.setFont(f11)
         p.setPen(qc(C['text_mut']))
         p.drawText(QRectF(x0 + 12, 0, self.LABEL_W - 16, self.RULER_H), Qt.AlignmentFlag.AlignVCenter, '时间尺')
         p.drawText(QRectF(x0 + 12, self.RULER_H + 18, self.LABEL_W - 16, 20), Qt.AlignmentFlag.AlignVCenter, '节拍')
@@ -279,7 +364,7 @@ class TimelineCanvas(QWidget):
             px = self.t_to_x(self.play_t)
             if px >= x0 + self.LABEL_W:
                 col = qc(C['warn'])
-                p.fillRect(QRectF(px - .75, 0, 1.5, self.height()), col)
+                p.fillRect(QRectF(px - .75, 0, 1.5, H), col)
                 p.setPen(Qt.PenStyle.NoPen)
                 p.setBrush(col)
                 p.drawPolygon(QPolygonF([QPointF(px - 6, 0), QPointF(px + 6, 0), QPointF(px, 9)]))
@@ -292,12 +377,13 @@ class TimelineCanvas(QWidget):
                 continue
             r = QRectF(x0 + 8, t['y'], self.LABEL_W - 12, t['h'])
             draw_diamond(p, r.left() + 3, r.center().y(), 3.5, fill=t['color'], inner=None)
-            p.setFont(ui_font(12 if t['key'] == 'line' else 11, bold=t['key'] == 'line'))
+            is_line = t['key'] == 'line'
+            p.setFont(f12b if is_line else f11)
             p.setPen(qc('#e3f4f7'))
             p.drawText(r.adjusted(11, 0, 0, 0), Qt.AlignmentFlag.AlignVCenter,
-                       QFontMetrics(p.font()).elidedText(t['label'], Qt.TextElideMode.ElideRight, int(r.width() - 12)))
+                       (fm12b if is_line else fm_head).elidedText(t['label'], Qt.TextElideMode.ElideRight, int(r.width() - 12)))
             if t['key'] in self._empty:
-                p.setFont(ui_font(11))
+                p.setFont(f11)
                 p.setPen(qc(C['text_dim']))
                 p.drawText(QRectF(x0 + self.LABEL_W + 8, t['y'], 200, t['h']), Qt.AlignmentFlag.AlignVCenter, '本场景没有')
 
@@ -520,8 +606,13 @@ class TimelineCanvas(QWidget):
                     return True
             for B, x, w in self._cols:
                 if x <= pos.x() <= x + w and pos.y() < self.HEAD_H:
-                    QToolTip.showText(e.globalPos(), f'节拍 {B.lab} · {self.P.beat_kind_label(B.b)}\n'
-                                      f'{M.fmt_ms(B.start)}–{M.fmt_ms(B.end)}（估算）', self)
+                    tip = f'节拍 {B.lab} · {self.P.beat_kind_label(B.b)}\n{M.fmt_ms(B.start)}–{M.fmt_ms(B.end)}（估算）'
+                    tag = original_tag(B.b) if self.P.data.get('originalHcb') else None
+                    if tag:
+                        tip += '\n' + ' · '.join(filter(None, (f'原作第 {tag[2]} 句' if tag[2] else '', tag[1])))
+                        if tag[3]:
+                            tip += f'\n有 {tag[3]} 处原作演出暂未还原（HCB 中保留原调用，仅预览不完整）'
+                    QToolTip.showText(e.globalPos(), tip, self)
                     return True
             QToolTip.hideText()
             e.ignore()
@@ -551,6 +642,182 @@ class ElideLabel(QLabel):
         p.setPen(qc(self._color))
         p.drawText(self.rect(), Qt.AlignmentFlag.AlignVCenter,
                    QFontMetrics(self.font()).elidedText(self.text(), Qt.TextElideMode.ElideRight, self.width()))
+
+
+class TransportButton(CrystalButton):
+    """试演栏按钮：自画图标（不靠字体里的符号）＋文字，外观同 CrystalButton。
+    悬停变亮；按下变暗、内容下沉 1px；用 Tab 移到按钮上时画虚线焦点框，空格 / 回车＝按下。
+    开关（toggle）左侧有方灯：亮＝开，按钮框也换成亮青色。按钮文字写「点了会做什么」，试演状态写在下方时间里。
+    鼠标点按钮不拿走焦点（TabFocus）：空格仍交给原来有焦点的时间轴 / 舞台（等点击＝继续、等配音＝跳过这一句）。"""
+
+    def __init__(self, text, icon=None, primary=False, toggle=False, short=None):
+        super().__init__(text, primary)
+        self.icon, self.short, self.compact = icon, short, False
+        self.min_text = 0                       # 主按钮：几种文字里最宽的那个，切换「播放 / 暂停 / 继续」时宽度不跳
+        self._kbd = False
+        self.setCheckable(toggle)
+        self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setAccessibleName(text)
+
+    def label(self):
+        return self.short if self.compact and self.short is not None else self.text()
+
+    def width_for(self, compact):
+        text = self.short if compact and self.short is not None else self.text()
+        w = (16 if compact else 24)
+        if text:
+            w += max(QFontMetrics(self.font()).horizontalAdvance(text), self.min_text)
+        if self.icon:
+            w += 10 + (5 if text else 0)
+        if self.isCheckable():
+            w += 13
+        return max(w, 28)
+
+    def sizeHint(self):
+        return QSize(self.width_for(self.compact), 24)
+
+    def minimumSizeHint(self):
+        return self.sizeHint()
+
+    def set_face(self, icon, text, tip):
+        """换图标 / 文字 / 提示（同样的内容不重画）。"""
+        if (self.icon, self.text(), self.toolTip()) != (icon, text, tip):
+            self.icon = icon
+            self.setText(text)
+            self.setToolTip(tip)
+            self.update()
+
+    def focusInEvent(self, e):
+        self._kbd = e.reason() in (Qt.FocusReason.TabFocusReason, Qt.FocusReason.BacktabFocusReason,
+                                   Qt.FocusReason.ShortcutFocusReason)
+        super().focusInEvent(e)
+
+    def focusOutEvent(self, e):
+        self._kbd = False
+        super().focusOutEvent(e)
+
+    def keyPressEvent(self, e):
+        if e.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            if not e.isAutoRepeat():
+                self.animateClick()
+            return
+        super().keyPressEvent(e)
+
+    def _draw_icon(self, p, r, color):
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(color)
+        x, y, h = r.left(), r.top(), r.height()
+        if self.icon == 'pause':
+            p.drawRect(QRectF(x + 1, y, 3, h))
+            p.drawRect(QRectF(x + 6, y, 3, h))
+        elif self.icon == 'first':
+            p.drawRect(QRectF(x, y, 2, h))
+            p.drawPolygon(QPolygonF([QPointF(x + 10, y), QPointF(x + 10, y + h), QPointF(x + 3, y + h / 2)]))
+        else:                                    # play
+            p.drawPolygon(QPolygonF([QPointF(x + 1, y), QPointF(x + 1, y + h), QPointF(x + 10, y + h / 2)]))
+
+    def paintEvent(self, _e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        r = QRectF(self.rect()).adjusted(.5, .5, -.5, -.5)
+        en, hov, down, on = self.isEnabled(), self.underMouse(), self.isDown(), self.isChecked()
+        k = 1.0 if en else .45
+        if self.primary:
+            g = QLinearGradient(r.left(), r.top(), r.right(), r.bottom() + r.height())
+            g.setColorAt(0, qc('#5aabbd', (.28 if down else .62 if hov else .42) * k))
+            g.setColorAt(1, qc('#c1eff3', (.12 if down else .2) * k))
+            p.fillRect(r, g)
+            pen = QPen(qc(C['white'], .95 * k), 1.3 if en else 1)
+        else:
+            p.fillRect(r, qc('#82c7d5', (.24 if down else .16 if hov else .11 if on else .06) * (1 if en else .6)))
+            pen = QPen(qc(C['leaf'] if on else C['btn_line'], (.95 if on or hov else .7) * k), 1)
+        if not en:
+            pen.setStyle(Qt.PenStyle.DashLine)
+        p.setPen(pen)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRect(r)
+        draw_caps(p, r, alpha=k)
+        if self._kbd and self.hasFocus():
+            p.setPen(QPen(qc(C['white'], .85), 1, Qt.PenStyle.DotLine))
+            p.drawRect(r.adjusted(3, 3, -3, -3))
+        text = self.label()
+        fm = QFontMetrics(self.font())
+        tw = fm.horizontalAdvance(text) if text else 0
+        cw = tw + ((10 + (5 if text else 0)) if self.icon else 0) + (13 if self.isCheckable() else 0)
+        dy = 1 if down else 0
+        x, cy = r.center().x() - cw / 2 + dy, r.center().y() + dy
+        fg = qc('#ffffff' if self.primary and en else C['text'] if en else '#8aa3aa')
+        if self.isCheckable():
+            lamp = QRectF(x, cy - 4, 8, 8)
+            if on:
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(qc(C['leaf'], .28 * k))
+                p.drawRect(lamp.adjusted(-2, -2, 2, 2))
+                p.setBrush(qc(C['leaf'], k))
+            else:
+                p.setPen(QPen(qc(C['btn_line'], .8 * k), 1))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRect(lamp)
+            x += 13
+        if self.icon:
+            self._draw_icon(p, QRectF(x, cy - 5, 10, 10), fg)
+            x += 10 + (5 if text else 0)
+        if text:
+            p.setPen(fg)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setFont(self.font())
+            p.drawText(QRectF(x, r.top() + dy, tw + 2, r.height()),
+                       Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, text)
+
+
+class TransportBar(QWidget):
+    """试演栏：从头 · 播放（暂停 / 继续）｜等待点击 · 声音 · 连播。
+    宽度够＝完整文字；不够时「从头」只留图标、按钮内边距收紧（文字本身不截断，全文在提示里）。"""
+
+    GAP = 8                                      # 动作组与开关组之间多留的空
+
+    def __init__(self, actions, toggles):
+        super().__init__()
+        self.buttons = list(actions) + list(toggles)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(4)
+        for b in actions:
+            lay.addWidget(b)
+        lay.addSpacing(self.GAP)
+        for b in toggles:
+            lay.addWidget(b)
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+
+    def _total(self, compact):
+        return sum(b.width_for(compact) for b in self.buttons) + self.layout().spacing() * len(self.buttons) + self.GAP
+
+    def sizeHint(self):
+        return QSize(self._total(False), 24)
+
+    def minimumSizeHint(self):
+        return QSize(self._total(True), 24)
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        compact = self.width() < self._total(False)
+        for b in self.buttons:
+            if b.compact != compact:
+                b.compact = compact
+                b.updateGeometry()
+                b.update()
+
+
+PLAY_TIPS = {
+    'pause': '暂停（空格）：停在这一刻，声音原地暂停；再按「播放」从这里继续',
+    'voice': '暂停（空格＝跳过这一句剩下的配音）：停在这一刻；再按「播放」从这里继续',
+    'hold': '继续（空格 / 点击舞台）：台词后的等待点击到此为止，往下播',
+    'paused': '播放（空格）：从暂停处原地继续',
+    'stopped': '播放（空格）：从停下的位置再试；停下的原因见下方试演时间的提示',
+    'ended': '播放（空格）：已播完，从场景开头重新试演（路线标记回到初始值）',
+    '': '播放（空格）：选中节拍时从该拍开头，没有选中时从场景开头；时间轴或舞台有焦点时按空格',
+}
 
 
 class TimelinePanel(PanelFrame):
@@ -595,23 +862,30 @@ class TimelinePanel(PanelFrame):
         self.add_beat.clicked.connect(lambda: menu.exec(self.add_beat.mapToGlobal(self.add_beat.rect().bottomLeft())))
         self.header.add_widget(self.add_beat)
         # 试演（第四阶段）：从头 / 播放·暂停 / 台词后等待点击；单场景、二维近似。第二十五阶段：「声音」开关
-        self.btn_start = CrystalButton('从头')
-        self.btn_start.setToolTip('从场景开头试演')
-        self.play = CrystalButton('播放')
-        self.play.setToolTip('试演：选中节拍时从该拍开头；暂停后原地继续；播完后从头（时间轴或舞台有焦点时也可以按空格）')
-        self.btn_click = CrystalButton('台词后等待点击')
-        self.btn_click.setCheckable(True)
-        self.btn_click.setToolTip('模拟玩家：台词显示完后在预计点击处停下，点击舞台或按空格继续')
-        self.btn_sound = CrystalButton('声音')
-        self.btn_sound.setCheckable(True)
+        # 本轮：试演栏改成 TransportBar——动作（从头 / 播放）在左，开关（等待点击 / 声音 / 连播）带灯在右；属性名与信号不变
+        self.btn_start = TransportButton('从头播', icon='first', short='')
+        self.btn_start.setToolTip('从头：从场景开头重新试演，路线标记回到初始值')
+        self.play = TransportButton('播放', icon='play', primary=True)
+        fm = QFontMetrics(self.play.font())
+        self.play.min_text = max(fm.horizontalAdvance(s) for s in ('播放', '暂停', '继续'))
+        self.play.setAccessibleName('播放 / 暂停')
+        self.play.setToolTip(PLAY_TIPS[''])
+        self.btn_click = TransportButton('等点击翻页', toggle=True, short='等点击')
+        self.btn_click.setAccessibleName('台词后等待点击')
+        self.btn_click.setToolTip('台词后等待点击（灯亮＝开）：模拟玩家，台词显示完后在预计点击处（时间轴 ▼）停下，'
+                                  '按空格或点击舞台继续；继续后若动作未完成，先等动作完成再进入下一节拍')
+        self.btn_sound = TransportButton('声音', toggle=True)
         self.btn_sound.setChecked(True)
-        self.btn_sound.setToolTip('试演时放音乐 / 音效 / 配音（只在按「播放」后）；关掉＝静音试演')
-        self.btn_next = CrystalButton('连播')         # 第三十四阶段：场景播完按出口进入下一个场景
-        self.btn_next.setCheckable(True)
-        self.btn_next.setToolTip('场景播完后按出口继续播放（可以进入别的章）；场景结尾的选项在舞台上等你选，条件按试演中的路线标记')
-        for b in (self.btn_start, self.play, self.btn_click, self.btn_sound, self.btn_next):
+        self.btn_sound.setAccessibleName('试演声音')
+        self.btn_sound.setToolTip('声音（灯亮＝开）：试演时放音乐 / 音效 / 配音与影片声音，只在按「播放」后；关掉＝静音试演')
+        self.btn_next = TransportButton('跨场连播', toggle=True, short='连播')   # 第三十四阶段：场景播完按出口进入下一个场景
+        self.btn_next.setAccessibleName('连播后续场景')
+        self.btn_next.setToolTip('连播后续场景（灯亮＝开）：场景播完后按出口继续播放（可以进入别的章）；'
+                                 '场景结尾的选项在舞台上等你选，条件分支按试演中的路线标记')
+        self.transport = TransportBar((self.btn_start, self.play), (self.btn_click, self.btn_sound, self.btn_next))
+        for b in self.transport.buttons:
             b.setEnabled(False)
-            self.header.add_widget(b)
+        self.header.add_widget(self.transport)
         self.btn_start.clicked.connect(self.startClicked)
         self.play.clicked.connect(self.playClicked)
         self.btn_click.toggled.connect(self.clickWaitToggled)
@@ -646,8 +920,16 @@ class TimelinePanel(PanelFrame):
         self.canvas.spacePressed.connect(self.spacePressed)
 
     def set_transport(self, status, t, total, message=''):
-        """试演状态：按钮文字、播放头与时刻（status＝'' 表示没有试演画面）。"""
-        self.play.setText('暂停' if status in ('playing', 'loading', 'voice', 'choice') else '继续' if status == 'hold' else '播放')
+        """试演状态：主按钮写「按了会做什么」（暂停 / 继续 / 播放），状态词写在下方时间里；播放头与时刻。
+        status＝'' 表示没有试演画面。"""
+        if status in ('playing', 'loading', 'choice'):
+            self.play.set_face('pause', '暂停', PLAY_TIPS['pause'])
+        elif status == 'voice':
+            self.play.set_face('pause', '暂停', PLAY_TIPS['voice'])
+        elif status == 'hold':
+            self.play.set_face('play', '继续', PLAY_TIPS['hold'])
+        else:
+            self.play.set_face('play', '播放', PLAY_TIPS.get(status, PLAY_TIPS['']))
         self.canvas.set_playhead(t if status else None)
         if status:
             word = {'playing': '播放中', 'loading': '读取中', 'hold': '等待点击', 'voice': '等配音', 'choice': '等待选择',
@@ -676,7 +958,7 @@ class TimelinePanel(PanelFrame):
     def resizeEvent(self, e):
         super().resizeEvent(e)
         if self.canvas.T and self.canvas.T.beats:
-            self.canvas._build()
+            self.canvas._resize(self.canvas._content_w, self.canvas._content_h)
         else:
             self.canvas._resize(0, 0)
 

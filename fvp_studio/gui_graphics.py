@@ -5,21 +5,41 @@ Decode the frozen HZC payload, not the path-only decoder cache: the PNG must
 belong to the SHA which the user selected even after archive replacements.
 """
 from collections import OrderedDict
+from copy import deepcopy
 from hashlib import sha256
 from io import BytesIO
 import re
+import struct
 from threading import RLock
 from urllib.parse import urlencode
 import zlib
 
+from PIL import Image
+
 from .bin_archive import archive_entry_table_file, hzc_metadata
-from .gui_runtime import API_ROOT, GuiRuntimeError, SHA_RE, fingerprint, integer
+from .gui_runtime import (
+    API_ROOT,
+    GuiRuntimeError,
+    RAW_FMT_ARGB32_PREMUL,
+    SHA_RE,
+    _SegmentedPacket,
+    _USE_NATIVE_PREMUL_BGRA,
+    _copy_and_normalize_native_body,
+    _np,
+    _sha256_hex,
+    fingerprint,
+    integer,
+)
 from .resource_builder import _decode_hzc_frame
 
 SCHEMA = "fvp-gui-graphic/1"
+RAW_IMAGE_MIME = "application/x-fvp-image"
+RAW_IMAGE_MAGIC = b"FVPIMG01"
+RAW_FMT_BGR888 = 1
+RAW_FMT_RGBA8888 = 3
 ARCHIVES = {
     "background": ("graph_bg.bin", "graph.bin"),
-    "cg": ("graph_vis.bin", "graph_vis1.bin", "graph_vis2.bin", "graph.bin"),
+    "cg": ("graph_vis.bin", "graph_vis1.bin", "graph_vis2.bin", "graph_vish.bin", "graph_sd.bin", "graph.bin"),
 }
 BG_NAME = re.compile(r"^(?:bg|back|background)(?:[_\-0-9]|$)", re.I)
 CG_NAME = re.compile(r"^(?!(?:album|sys|window|chr|char|face|bg))(?:.+[_-])(?:e|ev|cg|h)[0-9]", re.I)
@@ -28,15 +48,23 @@ STAFF_IMAGE_NAME = re.compile(r"staff[0-9]+(?:_(?:[0-9]+|b))?", re.I | re.ASCII)
 MAX_PIXELS = 24_000_000
 MAX_DECODE_BYTES = 256 * 1024 * 1024
 MAX_PAYLOAD_BYTES = 256 * 1024 * 1024
-MAX_PNG_CACHE_BYTES = 64 * 1024 * 1024
+MAX_PNG_CACHE_BYTES = 128 * 1024 * 1024
+MAX_PNG_CACHE_ITEMS = 32
+MAX_RAW_CACHE_BYTES = 256 * 1024 * 1024
+MAX_RAW_CACHE_ITEMS = 64
+MAX_GRAPHIC_MEMO_ITEMS = 512
 
 
 class GuiGraphics:
     def __init__(self, runtime):
         self.runtime = runtime
         self._tables = {}
+        self._table_maps = {}
         self._pngs = OrderedDict()
         self._png_bytes = 0
+        self._raws = OrderedDict()
+        self._raw_bytes = 0
+        self._graphic_memo = OrderedDict()
         self._lock = RLock()
 
     @staticmethod
@@ -72,8 +100,10 @@ class GuiGraphics:
             if archive == "graph_bg.bin":
                 return "background_archive"
             return "background_name" if BG_NAME.match(resource) else None
-        if archive.startswith("graph_vis"):
+        if archive.startswith("graph_vis") or archive == "graph_sd.bin":
             return "event_archive"
+        if archive == "graph.bin" and resource.casefold().startswith("eyecatch_"):
+            return "eyecatch"
         if archive == "graph.bin" and STAFF_IMAGE_NAME.fullmatch(resource):
             return "staff_image_name"
         return "event_name_candidate" if CG_NAME.match(resource) else None
@@ -84,15 +114,27 @@ class GuiGraphics:
             cached = self._tables.get(str(path))
             if cached and cached[0] == stamp:
                 return cached[1], stamp
-        rows = tuple(archive_entry_table_file(path))
-        names = [row[2] for row in rows]
-        if len(names) != len(set(names)):
+        rows = archive_entry_table_file(path)
+        by_name = {row[2]: (i, row[0], row[1]) for i, row in enumerate(rows)}
+        if len(by_name) != len(rows):
             raise GuiRuntimeError("ambiguous_resource", "BIN 中资源重名，拒绝选择", 422)
         if fingerprint(path) != stamp:
             raise GuiRuntimeError("source_changed", "素材档案在读取目录时变化", 409)
         with self._lock:
             self._tables[str(path)] = (stamp, rows)
+            self._table_maps[str(path)] = (stamp, by_name)
         return rows, stamp
+
+    def _table_map(self, path):
+        rows, stamp = self._table(path)
+        with self._lock:
+            cached = self._table_maps.get(str(path))
+            if cached and cached[0] == stamp:
+                return cached[1], stamp
+        by_name = {row[2]: (i, row[0], row[1]) for i, row in enumerate(rows)}
+        with self._lock:
+            self._table_maps[str(path)] = (stamp, by_name)
+        return by_name, stamp
 
     def catalog(self, source_id, category, q="", offset=0, limit=40, archive=None):
         self._category(category)
@@ -120,16 +162,16 @@ class GuiGraphics:
         return dict(ok=True, source=source.id, category=category, offset=offset,
                     limit=limit, total=len(items), items=items[offset:offset + limit])
 
-    def _entry(self, source_id, category, archive, resource):
+    def _entry(self, source_id, category, archive, resource, *, validate_pixels=True):
         source, path = self._archive(source_id, category, archive)
         if (not isinstance(resource, str) or not resource or len(resource) > 256
                 or "\x00" in resource or not self._basis(category, archive, resource)):
             raise GuiRuntimeError("graphic_not_found", "该素材不属于选定分类", 404)
-        rows, stamp = self._table(path)
-        found = [(i, row) for i, row in enumerate(rows) if row[2] == resource]
-        if len(found) != 1:
+        by_name, stamp = self._table_map(path)
+        hit = by_name.get(resource)
+        if hit is None:
             raise GuiRuntimeError("graphic_not_found", "选定资源不存在或重名", 404)
-        index, (offset, size, _) = found[0]
+        index, offset, size = hit
         if size > MAX_PAYLOAD_BYTES:
             raise GuiRuntimeError("image_too_large", "单个素材超过当前只读预览上限", 422)
         with path.open("rb") as stream:
@@ -138,7 +180,7 @@ class GuiGraphics:
         if len(payload) != size or fingerprint(path) != stamp:
             raise GuiRuntimeError("source_changed", "素材档案在读取资源时变化", 409)
         try:
-            meta = hzc_metadata(payload, validate_pixels=False).to_dict()
+            meta = hzc_metadata(payload, validate_pixels=validate_pixels).to_dict()
         except ValueError as exc:
             raise GuiRuntimeError("graphic_unresolved", "选定资源不是可解析的 HZC 图像", 422) from exc
         if meta["kind"] not in (0, 1, 2):
@@ -155,6 +197,31 @@ class GuiGraphics:
             payload_sha256=digest))
 
     def graphic(self, source_id, category, archive, resource):
+        # Same archive fingerprint -> same entry, HZC metadata and SHA; skip
+        # re-reading and fully inflating the payload on repeated imports/previews.
+        memo_key = None
+        if isinstance(resource, str):
+            try:
+                _source, memo_path = self._archive(source_id, category, archive)
+                memo_key = (_source.id, _source.name, category, archive, resource,
+                            fingerprint(memo_path))
+            except (GuiRuntimeError, OSError):
+                memo_key = None
+            if memo_key is not None:
+                with self._lock:
+                    hit = self._graphic_memo.get(memo_key)
+                    if hit is not None:
+                        self._graphic_memo.move_to_end(memo_key)
+                        return deepcopy(hit)
+        result = self._graphic(source_id, category, archive, resource)
+        if memo_key is not None and memo_key[-1] == fingerprint(memo_path):
+            with self._lock:
+                self._graphic_memo[memo_key] = deepcopy(result)
+                while len(self._graphic_memo) > MAX_GRAPHIC_MEMO_ITEMS:
+                    self._graphic_memo.popitem(last=False)
+        return result
+
+    def _graphic(self, source_id, category, archive, resource):
         source, path, stamp, index, payload, meta = self._entry(
             source_id, category, archive, resource)
         digest = sha256(payload).hexdigest()
@@ -175,7 +242,7 @@ class GuiGraphics:
         if not isinstance(payload_sha256, str) or not SHA_RE.fullmatch(payload_sha256):
             raise GuiRuntimeError("invalid_request", "须提供选定素材的 SHA256 指纹")
         source, path, stamp, index, payload, meta = self._entry(
-            source_id, category, archive, resource)
+            source_id, category, archive, resource, validate_pixels=False)
         digest = sha256(payload).hexdigest()
         if digest != payload_sha256.lower():
             raise GuiRuntimeError("source_changed", "素材指纹已变化，请重新核对", 409)
@@ -191,13 +258,22 @@ class GuiGraphics:
             raw = inflater.decompress(payload[44:], meta["raw_length"] + 1)
             if len(raw) != meta["raw_length"] or not inflater.eof:
                 raise ValueError("HZC 解压长度不一致")
-            bitmap = _decode_hzc_frame(raw, meta, frame)
+            if meta["kind"] == 0:
+                w, h = int(meta["width"]), int(meta["height"])
+                frame_size = w * h * 3
+                start = frame * frame_size
+                pixels_raw = raw[start:start + frame_size]
+                if len(pixels_raw) != frame_size:
+                    raise ValueError("解压后的 HZC 帧数据不完整")
+                bitmap = Image.frombytes("RGB", (w, h), pixels_raw, "raw", "BGR")
+            else:
+                bitmap = _decode_hzc_frame(raw, meta, frame)
         except (ValueError, zlib.error) as exc:
             raise GuiRuntimeError("graphic_unresolved", "HZC 图像解码失败", 422) from exc
         if bitmap.size != (meta["width"], meta["height"]):
             raise GuiRuntimeError("graphic_unresolved", "解码尺寸与选定画布不一致", 422)
         output = BytesIO()
-        bitmap.save(output, format="PNG")
+        bitmap.save(output, format="PNG", compress_level=1)
         data = output.getvalue()
         if fingerprint(path) != stamp:
             raise GuiRuntimeError("source_changed", "素材档案在解码期间变化", 409)
@@ -210,9 +286,124 @@ class GuiGraphics:
                     self._png_bytes -= len(old[0])
                 self._pngs[key] = answer
                 self._png_bytes += len(data)
-                while len(self._pngs) > 8 or self._png_bytes > MAX_PNG_CACHE_BYTES:
+                while len(self._pngs) > MAX_PNG_CACHE_ITEMS or self._png_bytes > MAX_PNG_CACHE_BYTES:
                     _, removed = self._pngs.popitem(last=False)
                     self._png_bytes -= len(removed[0])
+        return answer
+
+    def raw(self, source_id, category, archive, resource, frame=0, payload_sha256=None, if_none_match=None, revalidate_only=False):
+        """Lossless raw pixel transport for loopback desktop clients (Accept: application/x-fvp-image).
+
+        Performs the exact same frozen-payload SHA256 validation as ``png()``.
+        When ``if_none_match`` matches the deterministic content ID derived from the
+        verified archive payload digest, returns ``(None, content_id, content_id)``
+        so the handler can reply 304 Not Modified without inflating zlib.
+        When ``revalidate_only`` is True and the content ID does not match, returns
+        ``(False, None, None)`` without inflating so the server can acquire heavy_requests.
+        """
+        if not isinstance(payload_sha256, str) or not SHA_RE.fullmatch(payload_sha256):
+            raise GuiRuntimeError("invalid_request", "须提供选定素材的 SHA256 指纹")
+        source, path, stamp, index, payload, meta = self._entry(
+            source_id, category, archive, resource, validate_pixels=False)
+        expected_sha = payload_sha256.lower()
+        frame = integer(frame, "frame", 0, meta["frame_count"] - 1)
+        w, h = int(meta["width"]), int(meta["height"])
+        if meta["kind"] == 0:
+            fmt_code = RAW_FMT_BGR888
+        else:
+            fmt_code = RAW_FMT_ARGB32_PREMUL if _USE_NATIVE_PREMUL_BGRA else RAW_FMT_RGBA8888
+
+        key = (stamp, index, expected_sha, frame)
+        sha_fut = None
+        if if_none_match or revalidate_only:
+            digest = sha256(payload).hexdigest()
+            if digest != expected_sha:
+                raise GuiRuntimeError("source_changed", "素材指纹已变化，请重新核对", 409)
+            content_id = sha256(
+                f"fvp-img-v1|graphic|{digest}|{frame}|{fmt_code}|{w}|{h}".encode("ascii")
+            ).hexdigest()
+            if if_none_match and if_none_match.lower() == content_id:
+                if fingerprint(path) != stamp:
+                    raise GuiRuntimeError("source_changed", "素材档案在核对期间变化", 409)
+                return None, content_id, content_id
+            with self._lock:
+                cached = self._raws.get(key)
+                if cached:
+                    self._raws.move_to_end(key)
+                    if if_none_match and if_none_match.lower() in (cached[1], cached[2]):
+                        return None, cached[2], cached[2]
+                    return cached
+            if revalidate_only:
+                return False, None, None
+        else:
+            with self._lock:
+                cached = self._raws.get(key)
+                if cached:
+                    self._raws.move_to_end(key)
+            if cached:
+                digest = sha256(payload).hexdigest()
+                if digest != expected_sha:
+                    raise GuiRuntimeError("source_changed", "素材指纹已变化，请重新核对", 409)
+                return cached
+            sha_fut = self.runtime._aux_pool.submit(_sha256_hex, payload)
+        try:
+            raw_len = int(meta["raw_length"])
+            inflater = zlib.decompressobj()
+            raw_bytes = inflater.decompress(memoryview(payload)[44:], raw_len + 1)
+            if len(raw_bytes) != raw_len or not inflater.eof:
+                raise ValueError("HZC 解压长度不一致")
+            header = RAW_IMAGE_MAGIC + struct.pack("<III", w, h, fmt_code)
+            if fmt_code == RAW_FMT_BGR888:
+                frame_size = w * h * 3
+                start = frame * frame_size
+                if start == 0 and len(raw_bytes) == frame_size:
+                    pixels = raw_bytes
+                else:
+                    if start + frame_size > len(raw_bytes):
+                        raise ValueError("解压后的 HZC 帧数据不完整")
+                    pixels = memoryview(raw_bytes)[start:start + frame_size]
+                packet = _SegmentedPacket(header, pixels)
+            elif fmt_code == RAW_FMT_ARGB32_PREMUL:
+                frame_size = w * h * 4
+                start = frame * frame_size
+                if start + frame_size > len(raw_bytes):
+                    raise ValueError("解压后的 HZC 帧数据不完整")
+                out_arr = _np.empty(20 + frame_size, dtype=_np.uint8)
+                out_arr[:20] = _np.frombuffer(header, dtype=_np.uint8)
+                src_arr = _np.frombuffer(raw_bytes, dtype=_np.uint8, count=frame_size, offset=start)
+                _copy_and_normalize_native_body(src_arr, out_arr[20:])
+                packet = memoryview(out_arr).cast("B").toreadonly()
+            else:
+                bitmap = _decode_hzc_frame(raw_bytes, meta, frame)
+                if bitmap.size != (w, h):
+                    raise GuiRuntimeError("graphic_unresolved", "解码尺寸与选定画布不一致", 422)
+                packet = _SegmentedPacket(header, bitmap.tobytes())
+        except GuiRuntimeError:
+            raise
+        except (ValueError, zlib.error) as exc:
+            if sha_fut is not None and sha_fut.result() != expected_sha:
+                raise GuiRuntimeError("source_changed", "素材指纹已变化，请重新核对", 409) from exc
+            raise GuiRuntimeError("graphic_unresolved", "HZC 图像解码失败", 422) from exc
+        if sha_fut is not None:
+            digest = sha_fut.result()
+            if digest != expected_sha:
+                raise GuiRuntimeError("source_changed", "素材指纹已变化，请重新核对", 409)
+            content_id = sha256(
+                f"fvp-img-v1|graphic|{digest}|{frame}|{fmt_code}|{w}|{h}".encode("ascii")
+            ).hexdigest()
+        if fingerprint(path) != stamp:
+            raise GuiRuntimeError("source_changed", "素材档案在解码期间变化", 409)
+        answer = (packet, content_id, content_id)
+        with self._lock:
+            if len(packet) <= MAX_RAW_CACHE_BYTES:
+                old = self._raws.pop(key, None)
+                if old:
+                    self._raw_bytes -= len(old[0])
+                self._raws[key] = answer
+                self._raw_bytes += len(packet)
+                while len(self._raws) > MAX_RAW_CACHE_ITEMS or self._raw_bytes > MAX_RAW_CACHE_BYTES:
+                    _, removed = self._raws.popitem(last=False)
+                    self._raw_bytes -= len(removed[0])
         return answer
 
     def blur_pair(self, source_id, archive, resource):

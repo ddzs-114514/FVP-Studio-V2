@@ -41,8 +41,7 @@ class ChapterTransitionCatalog:
 
     @native_read_session()
     def binding(self, source_id, **options):
-        from .gui_target_selection import select_source, validate_options
-        from .gui_export_targets import NativeExportTargetCatalog
+        from .gui_target_selection import bind_runtime_target, select_source, target_input_stamp, validate_options
         from .gui_native_scene_export import bind_target
         from .native_screen_transition import NativeScreenTransition
         from .native_transition_masks import NativeTransitionMasks
@@ -50,10 +49,10 @@ class ChapterTransitionCatalog:
         source = select_source(self.runtime._source(source_id), options)
         key = (source_id, tuple(sorted(options.items())))
         with self.lock:
-            stamp = NativeExportTargetCatalog._stamp(source)
+            stamp = target_input_stamp(source)
             if key in self.cache and self.cache[key][0] == stamp:
                 return self.cache[key][1]
-            target = bind_target(source)
+            target = bind_runtime_target(self.runtime, source, bind_target)
             screen = NativeScreenTransition(target.context)
             screen.prepare_reveal(bytearray())
             screen.prepare_colour(bytearray())
@@ -65,7 +64,7 @@ class ChapterTransitionCatalog:
                 masks = None
                 message = str(exc)
             target.check_unchanged()
-            if NativeExportTargetCatalog._stamp(source) != stamp:
+            if target_input_stamp(source) != stamp:
                 raise ValueError("输出游戏在读取转场时发生变化。")
             result = dict(target=target, screen=screen, masks=masks, mask_message=message)
             self.cache[key] = (stamp, result)

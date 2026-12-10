@@ -17,7 +17,7 @@ import math
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (QBrush, QColor, QFontMetrics, QImage, QPainter, QPainterPath, QPen, QPixmap, QTextCharFormat, QTextCursor,
                            QTransform)
-from PySide6.QtWidgets import (QFrame, QGraphicsItem, QGraphicsPathItem, QGraphicsPixmapItem, QGraphicsRectItem,
+from PySide6.QtWidgets import (QGraphicsOpacityEffect, QFrame, QGraphicsItem, QGraphicsPathItem, QGraphicsPixmapItem, QGraphicsRectItem,
                                QGraphicsScene, QGraphicsSimpleTextItem, QGraphicsTextItem, QGraphicsView, QHBoxLayout,
                                QWidget)
 
@@ -60,6 +60,16 @@ def cgx_transform(cgx):
     t.scale(cgx['s'] / 100, cgx['s'] / 100)
     t.translate(-CX, -CY)
     return t
+
+
+def actor_order(sc, S):
+    """Draw back to front. Original groups take precedence over projected depth."""
+    groups = S.get('portraitGroups', {})
+    order = {key: (-group, i) for i, (key, group) in enumerate(groups.items())}
+    def rank(actor):
+        key = actor['key']
+        return order.get(key, (0, -S['actors'][key]['z']))
+    return sorted(sc['actors'], key=rank)
 
 
 def actor_geometry(P, a, A):
@@ -127,6 +137,91 @@ def compose_layers(layers, max_pixels=6_000_000):
     return QPixmap.fromImage(out), union
 
 
+# Period includes the hidden strip where each sprite wraps around.
+# (margin, vertical speed, (layer, horizontal speed, opacity, count))
+_PARTICLE_LAYOUTS = {
+    'snow300': ((72, 14), 400, ((0, 1500, .85, 100), (1, 1300, .55, 100))),
+    'particle000': ((177, 12), -500, ((0, 1700, .39, 50), (1, 1500, .39, 200))),
+}
+_SNOW_RECT = QRectF(0, 0, 1280, 720)
+
+
+def _build_snow_tiles(sprite, layers, period):
+    """每层一张可无缝平铺的预合成图。贴图超出原式隐藏边距时平铺与原式不等价，返回 None 走直接绘制。"""
+    size = sprite.deviceIndependentSize()
+    pw, ph = period
+    if size.width() > pw-1280 or size.height() > ph-720:
+        return None
+    tiles = []
+    for layer, _vx, alpha, count in layers:
+        img = QImage(pw, ph, QImage.Format.Format_ARGB32_Premultiplied)
+        img.fill(Qt.GlobalColor.transparent)
+        p = QPainter(img)
+        p.setOpacity(alpha)
+        for i in range(count):
+            bx = (i*577 + layer*403) % pw
+            by = (i*331 + layer*127) % ph
+            p.drawPixmap(bx, by, sprite)
+            if bx + size.width() > pw:
+                p.drawPixmap(bx - pw, by, sprite)
+            if by + size.height() > ph:
+                p.drawPixmap(bx, by - ph, sprite)
+                if bx + size.width() > pw:
+                    p.drawPixmap(bx - pw, by - ph, sprite)
+        p.end()
+        tiles.append(QPixmap.fromImage(img))
+    return tuple(tiles)
+
+
+class _AdditiveLight(QGraphicsPixmapItem):
+    def paint(self, painter, option, widget=None):
+        painter.save()
+        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Plus)
+        super().paint(painter, option, widget)
+        painter.restore()
+
+
+class _SnowItem(QGraphicsItem):
+    """1280×720 逻辑坐标；外部用 transform 缩放到舞台尺寸。"""
+
+    def __init__(self, parent, sprite, tiles, ms, layout):
+        super().__init__(parent)
+        self._sprite, self._tiles, self._ms = sprite, tiles, ms
+        self._margin, self._fall, self._layers = layout
+        self.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+        self.setAcceptHoverEvents(False)
+
+    def boundingRect(self):
+        return _SNOW_RECT
+
+    def shape(self):                     # 不拦截下方立绘的命中与提示
+        return QPainterPath()
+
+    def paint(self, painter, option, widget=None):
+        ms = self._ms
+        mx, my = self._margin
+        pw, ph = 1280 + mx, 720 + my
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
+        if self._tiles:
+            oy = math.floor((self._fall*ms/1000) % ph)
+            for (_layer, vx, _a, _count), tile in zip(self._layers, self._tiles):
+                ox = math.floor((-vx*ms/1000) % pw)
+                painter.drawTiledPixmap(_SNOW_RECT, tile,
+                                        QPointF((mx - ox) % pw, (my - oy) % ph))
+        else:                            # 贴图过大：原式逐粒直接绘制，无画布、无整图缩放
+            base = painter.opacity()
+            painter.setClipRect(_SNOW_RECT)
+            sprite = self._sprite
+            for layer, vx, alpha, count in self._layers:
+                painter.setOpacity(base*alpha)
+                for i in range(count):
+                    x = (i*577 + layer*403 - vx*ms/1000) % pw - mx
+                    y = (i*331 + layer*127 + self._fall*ms/1000) % ph - my
+                    painter.drawPixmap(int(x), int(y), sprite)
+        painter.restore()
+
+
 class StageView(QGraphicsView):
     MARGIN = 28
     rendered = Signal()
@@ -172,6 +267,10 @@ class StageView(QGraphicsView):
         # 停在旧时刻重画旧画面时也不丢；只有「重新读取图像」会清掉这些失败并按保存的 spec 再请求
         self._blocking = {}
         self._hits = []          # 这一帧里可点的区域（场景坐标, 键）：试演的选项与「跳过」
+        self._snow_cache = {}
+        self._tints = {}
+        self._snow_item = []
+        self._beat_snap = None
         self._snap = None        # 第三十四阶段：连播溶解时留下的旧画面（按 S['xfade'] 淡出）
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.show_message('尚未打开工程', '文件 → 打开工程（Ctrl+O），或把工程 JSON 拖进窗口')
@@ -200,6 +299,8 @@ class StageView(QGraphicsView):
         self._fit(force=True)
 
     def _set_frame(self, rect):
+        if self._frame == rect and self._scene.sceneRect() == rect:
+            return
         self._frame = rect
         self._scene.setSceneRect(rect)
         self._fit(force=True)
@@ -213,6 +314,7 @@ class StageView(QGraphicsView):
         """某张图读好 / 失败：当前画面或挡住下一帧的图像才重画（整幅重建；旧画面的图元早已清除，不会被改动）。
         重画只为更新画面与状态说明，不会让试演自己继续。"""
         if (key in self._wanted or key in self._blocking) and not self._pending:
+            self._beat_snap = None
             self._pending = True
             QTimer.singleShot(0, self._rerender)
 
@@ -275,20 +377,24 @@ class StageView(QGraphicsView):
 
     def take_snapshot(self):
         """连播溶解：把此刻舞台（旧场景的最后一帧）画成一张图，新场景画好后按 S['xfade'] 淡出。"""
+        self._snap = self._stage_picture()
+
+    def _stage_picture(self):
         r = getattr(self, '_stage_rect', None)
         if r is None:
-            self._snap = None
-            return
+            return None
         pm = QPixmap(max(1, int(r.width())), max(1, int(r.height())))
         pm.fill(QColor('#000000'))
         p = QPainter(pm)
         self._scene.render(p, QRectF(0, 0, pm.width(), pm.height()), r)
         p.end()
-        self._snap = pm
+        return pm
 
     def _request(self, args):
         P, sc, S = args[0], args[1], args[2]
         specs = plan_specs(plan_images(P, sc, S))
+        if 'dissolveFrom' in S:
+            specs.extend(plan_specs(plan_images(P, sc, S['dissolveFrom'])))
         v = self._blur_of(P, S)
         if v is not None and v['state'] == 'ok' and v.get('spec') is not None:
             specs.append(v['spec'])                 # 模糊图走同一个读取器与缓存
@@ -302,9 +408,13 @@ class StageView(QGraphicsView):
     def images_status(self, P, sc, S):
         """时刻 S（试演的下一帧）需要的原作图像是否都读好：('ok' | 'wait' | 'err', 原因)。
         没读的先请求（异步，不等待）；还没读到 / 失败的 spec 记在 _blocking（与正在显示的画面分开），供状态说明与手动重读使用。"""
+        if 'dissolveFrom' in S:
+            state, reason = self.images_status(P, sc, S['dissolveFrom'])
+            if state != 'ok':
+                return state, reason
         plan = plan_images(P, sc, S)
         entries = [plan.get(k) for k in ('bg', 'cg', 'bg_prev', 'cg_prev', 'ed')]
-        for k in ('actors', 'actors_from', 'actors_old'):
+        for k in ('actors', 'actors_from', 'actors_old', 'overlays'):
             entries += list(plan.get(k, {}).values())
         blocking, first_err, checking = {}, '', False
         # 背景模糊：配对读取中＝等候；读取失败＝停下（可重新读取）；没有配对 / 后端不支持＝不挡（舞台写明只显示清晰背景）
@@ -342,6 +452,7 @@ class StageView(QGraphicsView):
         """小范围预读（当前拍与下一拍结束时的画面）：只发请求，不等待。"""
         if not self.loader:
             return
+        self._prefetch.clear()
         for S in states:
             for s in plan_specs(plan_images(P, sc, S)):
                 self._prefetch.add(s.key)
@@ -358,6 +469,7 @@ class StageView(QGraphicsView):
     def end_frames(self):
         """离开试演（换选择 / 换场景 / 编辑 / 关闭）：不再保留预读键、挡住下一帧的记录与试演叠加。"""
         self._overlay = None
+        self._beat_snap = None
         self._prefetch = set()
         self._blocking = {}
 
@@ -424,6 +536,7 @@ class StageView(QGraphicsView):
         self._args, self._wanted, self.has_images = None, set(), False
         if self.loader:
             self.loader.keep_only(())
+        self._snow_item = []
         self._scene.clear()
         W, H = M.STAGE_W, M.STAGE_H
         self._scene.addRect(QRectF(0, 0, W, H), _pen(C['btn_line'], 1, .35, Qt.PenStyle.DashLine), QColor('#101a1e'))
@@ -473,7 +586,344 @@ class StageView(QGraphicsView):
         box.setToolTip(f'{title}\n{sub}')
         return box
 
-    def _graphic_layer(self, world, P, aid, entry, kind, S, z, opacity=1.0):
+    def _draw_actor_fx(self, world, P, sc, S, plan, z):
+        fx = S.get('actorFx')
+        if not fx:
+            return
+        key, q = fx['target'], fx['p']
+        actor, A = P.actor(sc, key), S['actors'].get(key)
+        if not actor or not A or not A['vis']:
+            return
+        body = P.body(A['body'])
+        if not body or not body.get('ext'):
+            return
+        image = body['ext']['image']
+        x, y, rect, _ = actor_geometry(P, actor, A)
+        ratio = rect.height() / image['height']
+        ms = fx.get('ms', 300)
+        mix = 1 - abs(ms % 600 - 300) / 300
+        layer = QGraphicsRectItem(QRectF(), world)
+        layer.setZValue(z)
+        layer.setPos(x, y)
+        layer.setTransform(actor_transform(A, self._aspect))
+        for i,name in enumerate(q['images']):
+            st, pix = self._image_state(plan['overlays'].get(name))
+            if st != 'ok':
+                continue
+            meta = P.data['originalHcb']['images'][name]
+            dx = meta['offset_x'] - image['offset_x']
+            dy = meta['offset_y'] - image['offset_y']
+            if q['preset'] in M.FLASH_TIMING:
+                step = ms / M.FLASH_TIMING[q['preset']][0]
+                if not q['loop']:
+                    step = min(step, 5)
+                phase = (step - i) % 4
+                alpha = min(1, phase, max(0, 3-phase)) if step >= i else 0
+                dx += q.get('offsetX', 0)
+                dy += q.get('offsetY', -15)
+            elif q['preset'] == 6:
+                alpha = mix if i == 0 else 1 - mix
+            else:
+                alpha = M.clamp(min(ms, 650 - ms) / 300, 0, 1)
+                shift = max(0, 1 - ms / 300)
+                dx += 240 * shift
+                dy += 180 * shift
+            item = QGraphicsPixmapItem(pix, layer)
+            item.setTransformationMode(Qt.TransformationMode.SmoothTransformation)
+            item.setPos(rect.left() + dx * ratio, rect.top() + dy * ratio)
+            item.setScale(ratio)
+            item.setOpacity(fx.get('opacity', 1) * alpha * A['alpha'] / 255)
+
+    def _snow_preview(self, stage, plan, ms, width, height, name, layer=None, index=0):
+        st, sprite = self._image_state(plan['overlays'][name])
+        if st != 'ok' or sprite.isNull():
+            return
+        if layer is None:
+            layout = _PARTICLE_LAYOUTS[name]
+        else:
+            layout = ((sprite.width(), sprite.height()), layer['vy'],
+                      ((index, -layer['vx'], layer['alpha']/255, layer['count']),))
+        item = _SnowItem(stage, sprite, self._snow_tiles(sprite, layout), ms, layout)
+        item.setTransform(QTransform.fromScale(width/1280, height/720))
+        item.setZValue(35)
+        self._snow_item.append(item)
+
+    def _snow_tiles(self, sprite, layout):
+        # cacheKey 在贴图被替换或改写时变化；同时持有 sprite，避免 key 被复用
+        key = (sprite.cacheKey(), layout)
+        if key not in self._snow_cache:
+            (mx, my), _, layers = layout
+            tiles = _build_snow_tiles(sprite, layers, (1280 + mx, 720 + my))
+            if len(self._snow_cache) >= 2:
+                self._snow_cache.pop(next(iter(self._snow_cache)))
+            self._snow_cache[key] = (sprite, tiles)
+        return self._snow_cache[key][1]
+
+    def advance_snow(self, ms):
+        if self._overlay is not None:
+            for item in self._snow_item:
+                item._ms = ms
+                item.update()
+
+    def _draw_reaction(self, stage, S, plan, width, height):
+        effects = S.get('stageFx', {})
+        if 'shake' in effects:
+            effect = effects['shake']
+            step = effect.get('stepMs', 20)
+            cycle, t = divmod(effect['ms'], 4*step)
+            if cycle < effect.get('cycles', 5):
+                amplitude = (32, 64, 96, 164)[effect.get('intensity', 0)]
+                if effect.get('decay', True):
+                    for _ in range(int(cycle)):
+                        amplitude = amplitude * 3 // 4
+                phase = 1 - abs((t % (2*step)) - step) / step
+                sx, sy = ((1, 0), (0, 1), (1, 1), (-1, 1))[effect.get('axis', 1)]
+                delta = (1 if t < 2*step else -1) * phase * amplitude
+                stage.moveBy(sx * delta * width / 800, sy * delta * height / 600)
+        if 'speed' in effects:
+            effect = effects['speed']
+            index = int(effect['ms'] // 100) % 3
+            scale, alpha = 1.2, 1
+        elif 'impact' in effects:
+            effect = effects['impact']
+            ms = effect['ms']
+            index = sum(ms >= t for t in (60, 110, 150, 180, 200, 220, 230))
+            scale, alpha = .75 * (1 + ms / 300), min(1, ms / 300)
+            if ms >= 240:
+                flash = QGraphicsRectItem(QRectF(0, 0, width, height), stage)
+                flash.setBrush(QColor('#fff'))
+                flash.setPen(QPen(Qt.PenStyle.NoPen))
+                flash.setOpacity(min(1, (ms - 240) / 50))
+                flash.setZValue(38)
+        else:
+            return
+        st, pix = self._image_state(plan['overlays'][effect['images'][index]])
+        if st == 'ok':
+            frame = QGraphicsPixmapItem(pix, stage)
+            frame.setZValue(37)
+            frame.setOpacity(alpha)
+            frame.setTransformationMode(Qt.TransformationMode.SmoothTransformation)
+            frame.setPos(width / 2, height / 2)
+            frame.setOffset(-pix.width() / 2, -pix.height() / 2)
+            frame.setTransform(QTransform.fromScale(scale * width / pix.width(), scale * height / pix.height()))
+
+    def _draw_eyecatch(self, stage, P, effect, plan, width, height):
+        images = effect['images']
+        sizes = P.data['originalHcb']['images']
+        layered = len(images) == 4
+        base = sizes[images[1] if layered else images[0]]
+        sx, sy = width / base['width'], height / base['height']
+        ms = effect.get('ms', 0)
+        title_ms = max(0, ms - effect['inMs'])
+        fade = min(1, title_ms / effect['titleMs'])
+        opacity = min(1, ms / effect['inMs'], (effect['duration'] - ms) / effect['outMs'])
+        for index, name in enumerate(images):
+            state, pix = self._image_state(plan['overlays'][name])
+            if state != 'ok':
+                continue
+            meta = sizes[name]
+            layer = QGraphicsPixmapItem(pix, stage)
+            layer.setZValue(86 + index * .1)
+            layer.setTransformationMode(Qt.TransformationMode.SmoothTransformation)
+            layer.setOffset(meta['offset_x'] - base['width'] / 2, meta['offset_y'] - base['height'] / 2)
+            scale, dx, dy, alpha = 1, 0, 0, opacity
+            if index == 0 and layered:
+                layer.setOffset(-meta['width'] / 2, -meta['height'] / 2)
+                remaining = (1 - min(1, ms / effect['bgMs'])) ** 2
+                scale = effect['bgTo'] + (effect['bgFrom'] - effect['bgTo']) * remaining
+                dx = effect.get('panTo', 0) * (1 - remaining) + effect.get('panFrom', 0) * remaining
+            elif index >= (2 if layered else len(images) - 1):
+                alpha *= fade
+                dy = effect['lineRise' if index == 3 else 'rise'] * (1 - fade) ** 2
+            elif index and effect.get('zoomMs'):
+                scale += (effect['zoomFrom'] - 1) * (1 - min(1, ms / effect['zoomMs'])) ** 2
+            layer.setOpacity(alpha)
+            layer.setPos(width / 2 + dx * sx, height / 2 + dy * sy)
+            layer.setTransform(QTransform.fromScale(sx * scale, sy * scale))
+
+    @staticmethod
+    def _layer_pose(layer, elapsed, ratio, pose=None):
+        if pose is None:
+            pose = dict(alpha=layer['alpha'], x=0, y=0, scale=1000)
+
+        def sample(segments, t, out=pose):
+            for seg in segments:
+                key, at, ms, start, end = seg[:5]
+                if t < at:
+                    continue
+                a = out[key] if start is None else start
+                f = min(1, (t-at) / ms)
+                if key != 'alpha':
+                    # Optional sixth element: native motion type 2 eases in; 3 (and the
+                    # old five-element default) eases out, as desktop_playback.ease.
+                    f = f*f if seg[5:] == [2] else 1 - (1-f)**2
+                out[key] = a + (end-a)*f
+
+        def cycle(clock, out=pose, tail=None):
+            # Loop pose at ``clock``; with ``tail``, only the motions begun by then,
+            # sampled ``tail`` ms later (a stopped thread's motions run to their end).
+            period = layer['period']
+            if clock >= period:
+                sample(layer['loop'], period, out)
+            s = clock % period
+            if tail is None:
+                sample(layer['loop'], s, out)
+            else:
+                sample([seg for seg in layer['loop'] if seg[1] <= s], s + tail, out)
+
+        sample(layer['intro'], elapsed / ratio)
+        if layer['loop']:
+            clock = elapsed - layer['delay'] * ratio
+            end = layer.get('loopEnd')
+            if end is not None and elapsed > end * ratio:
+                # ThreadExit: the loop stops where it was; kept axes finish the motion
+                # they are in, the others hold (a motion of the same kind replaces them).
+                stop = (end - layer['delay']) * ratio
+                if stop >= 0:
+                    base = dict(pose)
+                    cycle(stop)
+                    for key in layer.get('loopKeep') or ():
+                        ran = dict(base)
+                        cycle(stop, ran, clock - stop)
+                        pose[key] = ran[key]
+            elif clock >= 0:
+                cycle(clock)
+        return pose
+
+    def _draw_illustration(self, stage, P, clip, plan, width, height):
+        sizes = P.data['originalHcb']['images']
+        previous = clip.get('previous')
+        for base, fx in ((34, previous), (35, clip)):
+            if not fx:
+                continue
+            first = sizes[fx.get('scaleBasis') or fx['images'][0]]
+            if 'stageScale' in fx:
+                sx = width * fx['stageScale'] / M.STAGE_W
+                sy = height * fx['stageScale'] / M.STAGE_H
+            elif first['offset_x'] == first['offset_y'] == 0:
+                sx, sy = width / first['width'], height / first['height']
+            else:
+                sx, sy = width / M.STAGE_W, height / M.STAGE_H
+            intro = fx['introMs']
+            ratio = fx.get('duration', intro) / intro if intro else 1
+            clock = fx.get('freezeMs', fx.get('ms', 0))
+            elapsed = clock if 'duration' in fx else intro + clock
+            if fx is previous:
+                elapsed += clip.get('ms', 0)
+            for i, layer in enumerate(fx['layers']):
+                pose = self._layer_pose(layer, elapsed, ratio or 1)
+                if fx is previous:
+                    for motion in clip.get('outgoing', ()):
+                        if motion['plane'] == layer.get('plane'):
+                            self._layer_pose(motion, clip['ms'], clip['duration'] / max(1, clip['introMs']), pose)
+                for motion in fx.get('exit', ()):
+                    if motion['plane'] == layer.get('plane'):
+                        self._layer_pose(motion, fx['exitAt'], fx['exitRatio'], pose)
+                if pose['alpha'] <= 0:
+                    continue
+                name = layer['name']
+                st, pix = self._image_state(plan['overlays'][name])
+                if st != 'ok':
+                    continue
+                meta = sizes[name]
+                item = (_AdditiveLight if layer['additive'] else QGraphicsPixmapItem)(pix, stage)
+                item.setZValue(base + i * .01)
+                item.setOpacity(fx.get('opacity', 1) * pose['alpha'] / 255)
+                item.setTransformationMode(Qt.TransformationMode.SmoothTransformation)
+                scale = pose['scale'] / 1000 * fx.get('exitScale', 1)
+                px, py = layer.get('pivot') or fx.get('pivot', (0, 0))
+                item.setPos((px + (meta['offset_x'] - px)*scale + pose['x'])*sx,
+                            (py + (meta['offset_y'] - py)*scale + pose['y'])*sy)
+                item.setTransform(QTransform.fromScale(sx * scale, sy * scale))
+
+    def _draw_halo(self, stage, S, plan, width, height):
+        for key in ('halo', 'screenLight', 'vignette', 'lightPlane'):
+            light = S.get('stageFx', {}).get(key)
+            if not light:
+                continue
+            st, pix = self._image_state(plan['overlays'][light['images'][0]])
+            if st != 'ok':
+                continue
+            half = light.get('halfMs', 3000 if 'pulse' in light else 2000)
+            amplitude = light.get('zoom', 1100) / 1000 - 1
+            phase = light.get('ms', 0) % (2 * half)
+            scale = 1 + amplitude * min(phase, 2 * half - phase) / half if light.get('pulse', key == 'halo') else 1
+            item = _AdditiveLight if light.get('additive') else QGraphicsPixmapItem
+            glow = item(pix, stage)
+            glow.setZValue(36 if key == 'halo' else 37)
+            opacity = light.get('alpha', 255) / 255 * light.get('opacity', 1)
+            # Native alpha motion does not hold the dialogue or extend a beat.
+            if light.get('fadeMs') and 'ms' in light:
+                opacity *= min(1, max(0, light['ms'] / light['fadeMs']))
+            glow.setOpacity(opacity)
+            glow.setTransformationMode(Qt.TransformationMode.SmoothTransformation)
+            glow.setPos(width / 2, height / 2)
+            glow.setOffset(-pix.width() / 2, -pix.height() / 2)
+            glow.setTransform(QTransform.fromScale(scale * width / pix.width(), scale * height / pix.height()))
+
+    def _draw_stars(self, background, P, fx, plan):
+        # Thread 10. Layer 240 waits on both one-second ramps. Layer 241
+        # moves in parallel over two seconds, changing direction every other ramp.
+        ms = fx.get('ms', 0)
+        phase = ms % 2000
+        initial = 255 if ms < 1000 else 200
+        a = initial + (64 - initial) * phase / 1000 if phase < 1000 else 64 + 136 * (phase - 1000) / 1000
+        phase = ms % 4000
+        initial = 255 if ms < 2000 else 64
+        b = initial + (225 - initial) * phase / 2000 if phase < 2000 else 225 - 161 * (phase - 2000) / 2000
+        for name, alpha in zip(fx['images'], (a, b)):
+            st, pix = self._image_state(plan['overlays'][name])
+            if st == 'ok':
+                meta = P.data['originalHcb']['images'][name]
+                stars = QGraphicsPixmapItem(pix, background)
+                stars.setPos(meta['offset_x'], meta['offset_y'])
+                stars.setOpacity(alpha / 255)
+                stars.setTransformationMode(Qt.TransformationMode.SmoothTransformation)
+
+    @staticmethod
+    def _dissolve(layer, pix, progress, width, height, *, outgoing=False):
+        ramp = pix.toImage().convertToFormat(QImage.Format.Format_Alpha8)
+        ramp.reinterpretAsFormat(QImage.Format.Format_Indexed8)
+        alpha = (int(M.clamp((progress * 287 - i) * 8, 0, 255)) for i in range(256))
+        ramp.setColorTable([((255-a) if outgoing else a) << 24 for a in alpha])
+        brush = QBrush(ramp)
+        brush.setTransform(QTransform.fromScale(width / ramp.width(), height / ramp.height()))
+        effect = QGraphicsOpacityEffect()
+        effect.setOpacity(1)
+        effect.setOpacityMask(brush)
+        layer.setGraphicsEffect(effect)
+
+    def _place_graphic(self, item, P, S, aid, kind):
+        d = P.asset(aid)['ext']
+        pix = item.pixmap()
+        plane = S.get('bgPlane' if aid == S['bg'] else 'bgPrevPlane')
+        origin = P.data.get('originalHcb', {}).get('sourceId')
+        if (kind == 'bg' and d['source'] == origin
+                and (origin == 'sakura' or (origin == 'hoshi' and plane))):
+            # Older imports only stored the asset. Use the regular BG wrapper defaults.
+            if not plane:
+                plane = dict(x=0, y=50, z=2000, rotation=0, scale=2050, pivotX=800, pivotY=500)
+            cam = S['cam'] if self.cam_view else dict(cx=CX, cy=CY, zoom=100)
+            # HD bitmaps use a 1920x1080 canvas and a 1900 plane with a -200 camera.
+            # Undo the parent zoom here so the camera is applied only once.
+            zoom = cam['zoom'] / 100
+            depth, baseline, canvas = (1900, 2100, 1.5) if origin == 'hoshi' else (2000, 2000, 1)
+            distance = max(1, plane['z'] - depth + baseline / zoom)
+            ratio = baseline / (distance * zoom)
+            scale = plane['scale'] / (distance * zoom * canvas)
+            t = QTransform()
+            t.translate(cam['cx'] - (cam['cx'] - CX) * ratio + plane['x'] * scale,
+                        cam['cy'] - (cam['cy'] - CY) * ratio + plane['y'] * scale)
+            t.scale(scale, scale)
+            t.rotate(plane['rotation'] / 20)
+            t.translate(-plane['pivotX'], -plane['pivotY'])
+            item.setTransform(t)
+        else:
+            box = gx_box(d)
+            item.setPos(box.topLeft())
+            item.setTransform(QTransform.fromScale(box.width() / pix.width(), box.height() / pix.height()))
+
+    def _graphic_layer(self, world, P, aid, entry, kind, S, z, opacity=1.0, mask=None, plan=None):
         """背景 / CG 一层：原作图像（或同尺寸的说明框）；内置示意素材画参考框。返回是否画出了实际图像。
         opacity：切换中的新层按进度（同现行 Studio 的 bgMix / cgMix），旧层在下面保持不透明。"""
         name = '背景' if kind == 'bg' else 'CG'
@@ -481,6 +931,13 @@ class StageView(QGraphicsView):
         layer.setPen(QPen(Qt.PenStyle.NoPen))
         layer.setZValue(z)
         layer.setOpacity(max(0.0, min(1.0, opacity)))
+        if mask:
+            st, pix = self._image_state(mask)
+            name, progress = S['maskPreview']
+            if st == 'ok' and name != 'diss00':
+                self._dissolve(layer, pix, progress, M.STAGE_W, M.STAGE_H)
+            else:
+                layer.setOpacity(progress)
         if kind == 'cg' and S['cgx'] != {'x': 0, 'y': 0, 's': 100}:
             layer.setTransform(cgx_transform(S['cgx']))
         a = P.asset(aid)
@@ -497,7 +954,6 @@ class StageView(QGraphicsView):
             lab.setPos(16, 46 if kind == 'bg' else 76)
             return False
         d = a['ext']
-        box = gx_box(d)
         back = QGraphicsRectItem(QRectF(-160, -90, 1600, 900), layer)   # 同现行 Studio：图层底是黑色
         back.setBrush(QColor('#000000'))
         back.setPen(QPen(Qt.PenStyle.NoPen))
@@ -506,18 +962,29 @@ class StageView(QGraphicsView):
         if st == 'ok':
             item = QGraphicsPixmapItem(v, layer)
             item.setTransformationMode(Qt.TransformationMode.SmoothTransformation)
-            item.setPos(box.topLeft())
-            item.setTransform(QTransform.fromScale(box.width() / v.width(), box.height() / v.height()))
+            self._place_graphic(item, P, S, aid, kind)
             item.setToolTip(tip)
+            if plan and d['resource'] == 'BG063_020' and S.get('stageFx', {}).get('stars'):
+                self._draw_stars(item, P, S['stageFx']['stars'], plan)
             return True
+        box = gx_box(d)
         if st == 'wait':
             self._placeholder(layer, box, f'读取原作{name}…', d['resource'], False)
         else:
             self._placeholder(layer, box, f'原作{name}未显示', f'{d["resource"]} · {v} · 不用别的素材代替', True)
         return False
 
-    def _render(self, P, sc, S, vp, focus_keys):
-        self.render_count += 1
+    def _render(self, P, sc, S, vp, focus_keys, *, picture_only=False):
+        if not picture_only:
+            self.render_count += 1
+            if 'dissolveFrom' in S:
+                key = (id(sc), S['bi'], self.cam_view, vp['w'], vp['h'])
+                if not self._beat_snap or self._beat_snap[0] != key:
+                    self._render(P, sc, S['dissolveFrom'], vp, (), picture_only=True)
+                    self._beat_snap = (key, self._stage_picture())
+            else:
+                self._beat_snap = None
+        self._snow_item = []
         self._scene.clear()
         self._hits = []
         W, H = vp['w'], vp['h']
@@ -532,7 +999,7 @@ class StageView(QGraphicsView):
 
         stage = QGraphicsRectItem(QRectF(0, 0, W, H))
         stage.setPen(QPen(Qt.PenStyle.NoPen))
-        stage.setBrush(QColor('#0e171b'))
+        stage.setBrush(QColor(S.get('fill') or '#0e171b'))
         stage.setFlag(QGraphicsItem.GraphicsItemFlag.ItemClipsChildrenToShape, True)
         stage.setZValue(0)
         self._scene.addItem(stage)
@@ -551,20 +1018,47 @@ class StageView(QGraphicsView):
         playing = self._overlay is not None
         # 背景：切换渐变中旧背景在下层保持不透明，新背景按进度淡入；之前没有背景时从黑底淡入（同现行 Studio）
         bg_mix = S.get('bgMix', 1)
+        mask = S.get('maskPreview')
+        if mask and 'dissolveFrom' in S:
+            mask = None  # Full-scene transition is drawn on the outgoing snapshot below.
         if plan.get('bg_prev'):
             drawn += self._graphic_layer(world, P, S['bgPrev'], plan['bg_prev'], 'bg', S, .5)
         if S['bg']:
             drawn += self._graphic_layer(world, P, S['bg'], plan['bg'], 'bg', S, 1,
-                                         bg_mix if S.get('bgPrev') != S['bg'] and bg_mix < 1 else 1)
-        if not S['bg'] and not S['cg'] and not playing:
+                                         bg_mix if S.get('bgPrev') != S['bg'] and bg_mix < 1 else 1,
+                                         plan['overlays'].get(mask[0]) if mask else None, plan)
+        if not S['bg'] and not S['cg'] and not playing and not P.data.get('originalHcb'):
             t = self._text('此刻没有背景', 0, 0, fpx(22), C['text_dim'], z=4)
             t.setPos((W - t.boundingRect().width()) / 2, H * .36)
         blur_note = self._blur_layer(world, P, S) if S.get('blur') else ''
 
         # 立绘：远的先画（同现行 Studio 的 zIndex＝5000−景深）
-        order = sorted(sc['actors'], key=lambda a: -S['actors'][a['key']]['z'])
+        planes = {}
+        depths = {}
+        if self.cam_view:
+            for actor in sc['actors']:
+                depth = actor.get('originalDepth')
+                if M.is_num(depth) and depth > 0:
+                    key = actor['key']
+                    factor = P.depth_f(P.base_of(actor)['depth'], S['actors'][key]['z'])
+                    depths[key] = depth / factor
+        for depth in sorted(set(depths.values()), reverse=True):
+            # Sprite size already includes RS. Camera translation uses 1000 / distance
+            # on every plane, with Studio camera centers normalized to depth 2000.
+            z = 2000 - 200000 / cam['zoom']
+            actor_cam = dict(cx=CX+(cam['cx']-CX)*2000/depth, cy=CY+(cam['cy']-CY)*2000/depth,
+                             zoom=100*depth/max(1, depth-z))
+            actor_world = QGraphicsRectItem(QRectF(), stage)
+            actor_world.setPen(QPen(Qt.PenStyle.NoPen))
+            planes[depth] = actor_world
+            actor_world.setZValue(2)
+            actor_world.setTransform(cam_transform(actor_cam) * QTransform.fromScale(kx, ky))
+        order = actor_order(sc, S)
         for i, a in enumerate(order):
-            drawn += self._actor(world, P, sc, S, a, plan, i, focus_keys, fpx)
+            plane = planes.get(depths.get(a['key']), world)
+            drawn += self._actor(plane, P, sc, S, a, plan, i, focus_keys, fpx)
+            if S.get('actorFx') and S['actorFx']['target'] == a['key']:
+                self._draw_actor_fx(plane, P, sc, S, plan, 10 + i + .5)
 
         if plan.get('cg_prev'):
             drawn += self._graphic_layer(world, P, S['cgPrev'], plan['cg_prev'], 'cg', S, 29.5)
@@ -572,13 +1066,30 @@ class StageView(QGraphicsView):
             cg_mix = 1 if S.get('cgPrev') and S.get('cgPrev') == S['cg'] else S.get('cgMix', 1)
             drawn += self._graphic_layer(world, P, S['cg'], plan['cg'], 'cg', S, 30, cg_mix)
 
+        illustration = S.get('stageFx', {}).get('illustration')
+        if illustration:
+            self._draw_illustration(stage, P, illustration, plan, W, H)
+        self._draw_halo(stage, S, plan, W, H)
+        card = S.get('stageFx', {}).get('eyecatch')
+        if card:
+            self._draw_eyecatch(stage, P, card, plan, W, H)
+        self._draw_reaction(stage, S, plan, W, H)
         notes = []
         if blur_note:
             notes.append(blur_note)
         if S['sway'] and not playing:
             notes.append('持续运动：静止画面显示开始前的基准位置（播放时演示）')
-        pt = S.get('particle')                  # 当前粒子预设：只写一句，不画猜测的粒子
-        if pt:
+        pt = S.get('particle')
+        sprite = M.SAKURA_PARTICLES.get(pt.get('preset')) if pt else None
+        layers = M.particle_layers(P, pt.get('preset')) if pt else ()
+        if layers:
+            for index, layer in enumerate(layers):
+                self._snow_preview(stage, plan, pt.get('ms', 0), W, H, layer['name'], layer, index)
+            notes.append('粒子 · 原作贴图，轨迹近似')
+        elif sprite and sprite in plan.get('overlays', {}):
+            self._snow_preview(stage, plan, pt.get('ms', 0), W, H, sprite)
+            notes.append(('暴雪' if sprite == 'snow300' else '车外光迹') + ' · 原作贴图，轨迹近似')
+        elif pt:
             notes.append(self.particle_text(pt) if callable(self.particle_text) else f'粒子 · 预设 {pt.get("preset")}（不绘制粒子）')
         for n in S.get('notes') or ():          # 试演中的点头 / CG 转场说明（换算依据、未能模拟、原作遮罩不模拟）
             if n not in notes:
@@ -628,11 +1139,24 @@ class StageView(QGraphicsView):
             o.setPen(QPen(Qt.PenStyle.NoPen))
             o.setZValue(85)
             if cov['a'] >= .5:
-                notes.append(f'{"白" if cov["color"] == "#fff" else "黑"}场遮盖中')
+                tone = {'#fff': '白', '#000': '黑', '#c80000': '红', '#002060': '蓝'}.get(cov['color'], '彩色')
+                notes.append(f'{tone}场遮盖中')
 
+        if picture_only:
+            return
+        if self._beat_snap:
+            previous = QGraphicsPixmapItem(self._beat_snap[1])
+            wipe = S.get('maskPreview')
+            st, pix = self._image_state(plan['overlays'][wipe[0]]) if wipe and wipe[0] != 'diss00' else ('', None)
+            if st == 'ok':
+                self._dissolve(previous, pix, wipe[1], W, H, outgoing=True)
+            else:
+                previous.setOpacity(S['dissolveOpacity'])
+            previous.setZValue(1)
+            self._scene.addItem(previous)
         T = S.get('text')
         if T:
-            self._text_layer(P, T, W, H, k, fpx, plan)
+            self._text_layer(P, T, W, H, k, fpx, plan, frameless='framelessText' in S.get('stageFx', {}))
         xf = S.get('xfade')                     # 连播溶解：旧场景的画面按进度淡出（画在新场景上面）
         if xf and self._snap is not None:
             it = QGraphicsPixmapItem(self._snap)
@@ -646,7 +1170,9 @@ class StageView(QGraphicsView):
         if playing and callable(self.actions):
             self._buttons(self.actions(), W, H, k, fpx)
 
-        self.has_images = drawn > 0
+        self.has_images = drawn > 0 or bool(S.get('fill')) or any(
+            self._image_state(plan['overlays'][name])[0] == 'ok'
+            for fx in S.get('stageFx', {}).values() for name in fx['images'])
         # 「布局预览 / 静态预览 / 无声试演」只写在舞台标题栏（StagePanel.stamp）；画面里只写现在的状态
         if notes:
             self._label_box(' · '.join(notes), 14 * k, 10 * k, fpx(14), C['text'], back=(8, 16, 20, 200), z=95)
@@ -668,17 +1194,32 @@ class StageView(QGraphicsView):
         st, pm = self.loader.state(v['spec'].key) if self.loader else ('err', '没有图像读取器')
         if st != 'ok':
             return f'背景模糊 {n}：' + ('正在读取原作模糊图…' if st in ('wait', 'none') else f'原作模糊图读不到（{pm}）')
-        box = gx_box(P.asset(S['bg'])['ext'])
         layer = QGraphicsRectItem(QRectF(), world)
         layer.setPen(QPen(Qt.PenStyle.NoPen))
         layer.setZValue(1.5)
         layer.setOpacity(max(0.0, min(1.0, S['blur'] / 100)))
         item = QGraphicsPixmapItem(pm, layer)
         item.setTransformationMode(Qt.TransformationMode.SmoothTransformation)
-        item.setPos(box.topLeft())
-        item.setTransform(QTransform.fromScale(box.width() / pm.width(), box.height() / pm.height()))
+        self._place_graphic(item, P, S, S['bg'], 'bg')
         item.setToolTip(f'原作模糊背景 {v["spec"].label} · 强度 {n}')
         return ''
+
+    def _tinted(self, pix, rgb):
+        if not rgb or rgb == (100, 100, 100):
+            return pix
+        key = (pix.cacheKey(), rgb)
+        if key not in self._tints:
+            from PIL import Image
+            im = pix.toImage().convertToFormat(QImage.Format.Format_RGBA8888)
+            src = Image.frombuffer('RGBA', (im.width(), im.height()), im.constBits(), 'raw',
+                                   'RGBA', im.bytesPerLine(), 1)
+            lut = [v * c // 100 if c <= 100 else min(255, v+c-100) for c in rgb for v in range(256)]
+            data = src.point(lut + list(range(256))).tobytes()
+            result = QPixmap.fromImage(QImage(data, im.width(), im.height(), QImage.Format.Format_RGBA8888))
+            if len(self._tints) >= 6:
+                self._tints.pop(next(iter(self._tints)))
+            self._tints[key] = result
+        return self._tints[key]
 
     def _actor(self, world, P, sc, S, a, plan, i, focus_keys, fpx):
         A = S['actors'][a['key']]
@@ -713,18 +1254,19 @@ class StageView(QGraphicsView):
             g.setToolTip(tip + '\n（节拍结束时不在场）')
         elif st == 'ok':
             layers = None
+            v = self._tinted(v, A.get('tint'))
             sw, xf = A.get('sw'), A.get('xf')
             if sw:
                 # 换装渐变：旧身体＋旧表情（换装前的框）× (1−p) ＋ 新身体（目标表情）× p，线性相加；整体透明度＝A.alpha
                 so, ov = self._image_state(plan['actors_old'].get(a['key']))
                 if so == 'ok':
-                    layers = [(ov, old_layer_rect(P, A, f), 1 - sw['p']), (v, rect, sw['p'])]
+                    layers = [(self._tinted(ov, sw.get('tint')), old_layer_rect(P, A, f), 1 - sw['p']), (v, rect, sw['p'])]
                     tip += f'\n换装渐变中 {sw["p"] * 100:.0f}%'
             elif xf and xf.get('body') == A['body']:
                 # 表情渐变：同一身体的旧表情 × (1−p) ＋ 新表情 × p（相同的像素保持原样，身体不会变淡）
                 sf, fv = self._image_state(plan['actors_from'].get(a['key']))
                 if sf == 'ok':
-                    layers = [(fv, rect, 1 - xf['p']), (v, rect, xf['p'])]
+                    layers = [(self._tinted(fv, A.get('tint')), rect, 1 - xf['p']), (v, rect, xf['p'])]
                     tip += f'\n表情 #{xf["from"]} → #{A["expr"]} 渐变中 {xf["p"] * 100:.0f}%'
             if layers:
                 pix, r0 = compose_layers(layers)
@@ -821,7 +1363,7 @@ class StageView(QGraphicsView):
             self._hits.append((r, key))
             x = r.left() - 10 * k
 
-    def _text_layer(self, P, T, W, H, k, fpx, plan=None):
+    def _text_layer(self, P, T, W, H, k, fpx, plan=None, *, frameless=False):
         kind = T['kind']
         playing = self._overlay is not None
         if playing and kind == 'intro':
@@ -835,17 +1377,20 @@ class StageView(QGraphicsView):
             return
         box = QRectF(W * .06, H * .7, W * .88, H * .25)
         if kind in ('line', 'choice'):
-            r = self._scene.addRect(box, _pen(C['btn_line'], 1, .6), QColor(8, 18, 22, 205))
-            r.setZValue(70)
-            speaker = P.speaker_name(T['speaker']) if kind == 'line' else '旁白'
+            if not frameless:
+                r = self._scene.addRect(box, _pen(C['btn_line'], 1, .6), QColor(8, 18, 22, 205))
+                r.setZValue(70)
+            speaker = P.line_speaker(T) if kind == 'line' else '旁白'
             col = P.speaker_color(T['speaker']) if kind == 'line' else '#8b919c'
             self._text(speaker, box.left() + 22 * k, box.top() + 12 * k, fpx(22), col, bold=True, z=72)
             body = T['text'] if kind == 'line' else T['prompt']
             if 'shown' in T:   # 试演：按打字速度显示到当前字数
                 body = body[:max(0, T['shown'])]
-            self._wrap(body, QRectF(box.left() + 20 * k, box.top() + 44 * k, box.width() - 40 * k, box.height()),
-                       fpx(23), '#f4fdff', z=72)
-            if self._overlay is None:
+            area = QRectF(box.left() + 20 * k, box.top() + 44 * k, box.width() - 40 * k, box.height())
+            if frameless:
+                self._wrap(body, area.translated(k, k), fpx(23), '#071015', z=71)
+            self._wrap(body, area, fpx(23), '#f4fdff', z=72)
+            if self._overlay is None and not frameless:
                 self._text('台词框位置示意', box.right() - 150 * k, box.bottom() - 26 * k, fpx(13), C['text_dim'], z=72)
         if kind == 'choice':
             n = len(T['options'])
@@ -886,7 +1431,10 @@ class StageView(QGraphicsView):
         clip = self._clip(W, H, 71)
         rect = QRectF(96 * k, 48 * k, W - 192 * k, H - 96 * k)
         for shadow in (True, False):
-            t = QGraphicsTextItem(clip)
+            t = QGraphicsTextItem()
+            # Register the text with the scene before parenting it to the clip.
+            self._scene.addItem(t)
+            t.setParentItem(clip)
             t.setDefaultTextColor(QColor(0, 0, 0, 140) if shadow else qc(T['color']))
             t.setFont(ui_font(max(10, int(T['size'] * k))))
             t.setTextWidth(rect.width())

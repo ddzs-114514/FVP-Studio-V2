@@ -1413,7 +1413,7 @@ def _embedded_native_form_pivots(
     *,
     selector: int,
     action_code: int,
-    outfit_code: int,
+    outfit_code: int | None,
     expression_code: int,
     form_codes: Iterable[int],
     layout: _DispatcherStackLayout | None = None,
@@ -1435,9 +1435,11 @@ def _embedded_native_form_pivots(
     known_arguments = {
         layout.selector: int(selector),
         layout.action: int(action_code),
-        layout.outfit: int(outfit_code),
         layout.expression: int(expression_code),
     }
+    # Keep unknown outfits unresolved. Only outfit-independent pivots can match.
+    if outfit_code is not None:
+        known_arguments[layout.outfit] = int(outfit_code)
     matches: dict[int, list[tuple[int, int, int, int]]] = {
         value: [] for value in normalized_forms
     }

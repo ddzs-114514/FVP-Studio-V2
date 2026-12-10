@@ -23,7 +23,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
-from PySide6.QtCore import QRectF, Qt, QTimer, Signal  # noqa: E402
+from PySide6.QtCore import QRectF, QSettings, Qt, QTimer, Signal  # noqa: E402
 from PySide6.QtGui import QAction, QBrush, QCursor, QKeySequence, QPainter  # noqa: E402
 from PySide6.QtWidgets import (QApplication, QComboBox, QDockWidget, QGridLayout, QLabel, QListWidget,  # noqa: E402
                                QListWidgetItem, QMainWindow, QMenu, QMessageBox, QPushButton, QScrollArea, QSplitter,
@@ -34,6 +34,7 @@ import desktop_action_ops as O  # noqa: E402
 import desktop_actions as A  # noqa: E402
 import desktop_asset_editor as AE  # noqa: E402
 import desktop_asset_import as AI  # noqa: E402
+import desktop_beat_cut as BC  # noqa: E402
 import desktop_beat_ops as BO  # noqa: E402
 from desktop_edit import BEAT_OPS_KINDS as BO_KINDS  # noqa: E402
 import desktop_edit as E  # noqa: E402
@@ -41,6 +42,7 @@ import desktop_audio as AU  # noqa: E402
 import desktop_particles as PT  # noqa: E402
 import desktop_entry_selection as ES  # noqa: E402
 import desktop_export as DX  # noqa: E402
+import desktop_exit as EXIT  # noqa: E402
 import desktop_extra_actions as XA  # noqa: E402
 import desktop_library_page as LP  # noqa: E402
 import desktop_opening_page as OPG  # noqa: E402
@@ -91,7 +93,7 @@ def soft_wrap(text):
 def wrap_label(text, role=None, px=12, selectable=True):
     """属性栏的值：自动折行、可缩窄（不把滚动区撑宽），长内容另有 tooltip。"""
     text = str(text)
-    lab = make_label(soft_wrap(text), role, px=px, wrap=True, selectable=selectable)
+    lab = make_label(soft_wrap(text), role, px=None if px == 12 else px, wrap=True, selectable=selectable)
     lab.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
     lab.setMinimumWidth(40)
     if len(text) > 24:
@@ -139,6 +141,8 @@ def action_rows(P, sc, a):
     if ty == 'exit':
         return [('方式', M.EXIT_LABEL.get(q.get('preset'), v(q.get('preset'))))]
     if ty == 'move':
+        if M.move_segments(a):
+            return [('移动路径', M.move_segments_tip(q['segments'], a['dur']))]
         return [('X', v(q.get('x'))), ('底边 Y', '保持高度（null）' if q.get('y') is None else v(q.get('y')))]
     if ty == 'fade':
         return [('透明度', f'{v(q.get("alpha"))}（0～255）')]
@@ -244,34 +248,43 @@ class ScenePanel(PanelFrame):
 
     def show_chapter(self, P, ch, scene_id):
         self._sync = True
+        chapter_changed = self._ch is not ch
         try:
-            self.combo.setCurrentIndex(P.chapter_index(ch))
-            if self._ch is not ch:
-                self.list.clear()
-                for i, sid in enumerate(ch['scenes']):
-                    sc = P.scenes[sid]
-                    it = QListWidgetItem(f'#{i + 1}  {sc["title"] or "（无标题）"}')
-                    it.setData(ID_ROLE, sid)
-                    badge, kind = P.exit_badge(sid)
-                    it.setData(BADGE_ROLE, badge)
-                    it.setData(BADGE_KIND_ROLE, kind)
-                    notes = P.scene_issue_notes(sc)
-                    it.setData(SUB_ROLE, f'{sid} · {len(P.all_beats(sc))} 拍 · {len(sc["actors"])} 角色' + (' · 有提示' if notes else ''))
-                    it.setToolTip('\n'.join([f'{P.scene_tag(sid)} {sc["title"]}'] + [e['label'] + (f' → {P.scene_tag(e["target"])}' if e['target'] else '') for e in P.exits(sid)] + notes))
-                    self.list.addItem(it)
-                self._ch = ch
+            ci = P.chapter_index(ch)
+            if self.combo.currentIndex() != ci:
+                self.combo.setCurrentIndex(ci)
+            if chapter_changed:
+                self.list.setUpdatesEnabled(False)
+                try:
+                    self.list.clear()
+                    for i, sid in enumerate(ch['scenes']):
+                        sc = P.scenes[sid]
+                        it = QListWidgetItem(f'#{i + 1}  {sc["title"] or "（无标题）"}')
+                        it.setData(ID_ROLE, sid)
+                        badge, kind = P.exit_badge(sid)
+                        it.setData(BADGE_ROLE, badge)
+                        it.setData(BADGE_KIND_ROLE, kind)
+                        notes = P.scene_issue_notes(sc)
+                        it.setData(SUB_ROLE, f'{sid} · {len(P.all_beats(sc))} 拍 · {len(sc["actors"])} 角色' + (' · 有提示' if notes else ''))
+                        it.setToolTip('\n'.join([f'{P.scene_tag(sid)} {sc["title"]}'] + [e['label'] + (f' → {P.scene_tag(e["target"])}' if e['target'] else '') for e in P.exits(sid)] + notes))
+                        self.list.addItem(it)
+                    self._ch = ch
+                finally:
+                    self.list.setUpdatesEnabled(True)
             for i in range(self.list.count()):
                 if self.list.item(i).data(ID_ROLE) == scene_id:
-                    self.list.setCurrentRow(i)
-                    self.list.scrollToItem(self.list.item(i))
+                    if self.list.currentRow() != i:
+                        self.list.setCurrentRow(i)
+                        self.list.scrollToItem(self.list.item(i))
                     break
         finally:
             self._sync = False
-        first = ch['scenes'][0]
-        self.entry.setText(f'章节入口 → #1 {P.scenes[first]["title"] or "（无标题）"}' + (f'\n{ch["note"]}' if ch.get('note') else ''))
-        ends, outs = P.chapter_exits(ch)
-        parts = [f'#{i + 1} ■ 结束' for i, _ in ends] + [f'#{i + 1} ↗ {P.scene_tag(t)}' for i, _, t in outs]
-        self.exits.setText('章节出口：' + ('　'.join(parts) if parts else '（没有结束或去别章的出口）'))
+        if chapter_changed:
+            first = ch['scenes'][0]
+            self.entry.setText(f'章节入口 → #1 {P.scenes[first]["title"] or "（无标题）"}' + (f'\n{ch["note"]}' if ch.get('note') else ''))
+            ends, outs = P.chapter_exits(ch)
+            parts = [f'#{i + 1} ■ 结束' for i, _ in ends] + [f'#{i + 1} ↗ {P.scene_tag(t)}' for i, _, t in outs]
+            self.exits.setText('章节出口：' + ('　'.join(parts) if parts else '（没有结束或去别章的出口）'))
 
 
 class BeatPanel(PanelFrame):
@@ -307,40 +320,59 @@ class BeatPanel(PanelFrame):
 
     def show_scene(self, P, sc):
         self._sync = True
-        self.tree.clear()
-        self.items = {}
+        self.tree.setUpdatesEnabled(False)
+        try:
+            self.tree.clear()
+            self.items = {}
+            top_items = []
+            br_line = QBrush(qc('#eef9fc'))
+            br_mut = QBrush(qc(C['text_mut']))
+            br_tx = QBrush(qc(C['transition']))
+            n_all = [0]
 
-        def add(parent, beats, inner):
-            for j, b in enumerate(beats):
-                num = f'第 {j + 1} 拍' if inner else str(j + 1)
-                it = QTreeWidgetItem([f'{num}  {P.beat_brief(b)}'])
-                it.setData(0, ID_ROLE, b['id'])
-                it.setToolTip(0, f'节拍 {P.beat_label(sc, b["id"])} · {P.beat_kind_label(b)}\n{P.beat_brief(b)}')
-                if b['kind'] == 'line':
-                    it.setForeground(0, QBrush(qc('#eef9fc')))
-                elif b['kind'] in ('transition', 'wait'):
-                    it.setForeground(0, QBrush(qc(C['text_mut'])))
-                (parent.addChild if parent else self.tree.addTopLevelItem)(it)
-                self.items[b['id']] = it
-                if b['kind'] == 'choice':
-                    for k, o in enumerate(b.get('options') or []):
-                        fx = P.effects_text(o.get('effects'))
-                        oi = QTreeWidgetItem([f'选项 {k + 1}「{o.get("label", "")}」' + (f'（{fx}）' if fx else '')])
-                        oi.setFlags(Qt.ItemFlag.ItemIsEnabled)
-                        oi.setForeground(0, QBrush(qc(C['transition'])))
-                        it.addChild(oi)
-                        if isinstance(o.get('beats'), list):
-                            add(oi, o['beats'], True)
-                        else:
-                            for ln in o.get('lines') or []:
-                                li = QTreeWidgetItem([f'{P.speaker_name(ln["speaker"])}：{ln["text"]}（旧格式台词）'])
-                                li.setFlags(Qt.ItemFlag.ItemIsEnabled)
-                                oi.addChild(li)
-        add(None, sc['beats'], False)
-        self.tree.expandAll()
-        self._sync = False
-        n_pub, n_all = len(sc['beats']), len(P.all_beats(sc))
-        self.count.setText(f'{n_pub} 拍' + (f' · 含分支 {n_all}' if n_all != n_pub else ''))
+            def add(parent, beats, inner, prefix):
+                for j, b in enumerate(beats):
+                    n_all[0] += 1
+                    num = f'第 {j + 1} 拍' if inner else str(j + 1)
+                    lab = str(j + 1) if prefix is None else f'{prefix} 第 {j + 1} 拍'
+                    brief = P.beat_brief(b)
+                    it = QTreeWidgetItem([f'{num}  {brief}'])
+                    it.setData(0, ID_ROLE, b['id'])
+                    it.setToolTip(0, f'节拍 {lab} · {P.beat_kind_label(b)}\n{brief}')
+                    kind = b['kind']
+                    if kind == 'line':
+                        it.setForeground(0, br_line)
+                    elif kind in ('transition', 'wait'):
+                        it.setForeground(0, br_mut)
+                    if parent is not None:
+                        parent.addChild(it)
+                    else:
+                        top_items.append(it)
+                    self.items[b['id']] = it
+                    if kind == 'choice':
+                        for k, o in enumerate(b.get('options') or []):
+                            fx = P.effects_text(o.get('effects'))
+                            oi = QTreeWidgetItem([f'选项 {k + 1}「{o.get("label", "")}」' + (f'（{fx}）' if fx else '')])
+                            oi.setFlags(Qt.ItemFlag.ItemIsEnabled)
+                            oi.setForeground(0, br_tx)
+                            it.addChild(oi)
+                            if isinstance(o.get('beats'), list):
+                                add(oi, o['beats'], True, f'{lab} · 选项 {k + 1}')
+                            else:
+                                for ln in o.get('lines') or []:
+                                    li = QTreeWidgetItem([f'{P.speaker_name(ln["speaker"])}：{ln["text"]}（旧格式台词）'])
+                                    li.setFlags(Qt.ItemFlag.ItemIsEnabled)
+                                    oi.addChild(li)
+            add(None, sc['beats'], False, None)
+            if top_items:
+                self.tree.addTopLevelItems(top_items)
+                if n_all[0] != len(sc['beats']):
+                    self.tree.expandAll()
+        finally:
+            self.tree.setUpdatesEnabled(True)
+            self._sync = False
+        n_pub = len(sc['beats'])
+        self.count.setText(f'{n_pub} 拍' + (f' · 含分支 {n_all[0]}' if n_all[0] != n_pub else ''))
         notes = P.scene_issue_notes(sc)
         self.note.setText('\n'.join(notes[:4]) + (f'\n……另有 {len(notes) - 4} 条' if len(notes) > 4 else ''))
         self.note.setVisible(bool(notes))
@@ -582,10 +614,14 @@ class PropsPanel(PanelFrame):
         if not getattr(w, '_has_action_editor', False):
             self.action_editor = None
         self.ops_bar = getattr(w, '_ops_bar', None)
-        old = self.scroll.takeWidget()
-        if old is not None:
-            old.deleteLater()
-        self.scroll.setWidget(w)
+        self.scroll.setUpdatesEnabled(False)
+        try:
+            old = self.scroll.takeWidget()
+            if old is not None:
+                old.deleteLater()
+            self.scroll.setWidget(w)
+        finally:
+            self.scroll.setUpdatesEnabled(True)
 
     def _section(self, v, title, rows):
         v.addWidget(SectionHeader(title))
@@ -597,7 +633,7 @@ class PropsPanel(PanelFrame):
         for i, row in enumerate(rows):
             key, val = row[0], row[1]
             role = row[2] if len(row) > 2 else None
-            k = make_label(key, 'key', px=12, wrap=True)
+            k = make_label(key, 'key', wrap=True)
             k.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop)
             k.setMinimumWidth(56 if key else 0)
             k.setMaximumWidth(84)
@@ -760,7 +796,18 @@ class PropsPanel(PanelFrame):
                     rows.append(('汇合', '各自结束场景'))
             self._section(v, '场景中途的选项', rows)
         elif k == 'wait':
-            self._section(v, '等待动作完成', [('说明', '没有台词：等本节拍的动作完成后进入下一拍')])
+            if 'originalWait' in b and self.editable and self.caps_fn:
+                sid, bid = sc['id'], b['id']
+                form = XA.FieldForm('定时等待', [XA.F('dur', '时长', 'int', lo=1, hi=60000, step=100, suffix=' ms')],
+                                    {'dur': b['dur']})
+                form.committed.connect(lambda edits: self.beatTxEdited.emit(sid, bid, {'dur': edits['dur']}))
+                form.stateChanged.connect(self.actionDraftChanged)
+                self.action_editor = w._has_action_editor = form
+                v.addWidget(form)
+            elif M.is_num(b.get('dur')) and b['dur'] > 0:
+                self._section(v, '定时等待', [('时长', f'{M.fmt_val(b["dur"])} ms')])
+            else:
+                self._section(v, '等待动作完成', [('说明', '没有台词：等本节拍的动作完成后进入下一拍')])
         if self.editable and k in SB.NEW_KINDS:
             # 第十九阶段：引言 / 影片 / ED / 选项的字段（表单；草稿保护同动作面板）
             form = SB.make_form(P, sc, b)
@@ -775,7 +822,7 @@ class PropsPanel(PanelFrame):
                     v.addWidget(self._option_menu_button(b))
                 if k == 'movie':
                     v.addWidget(self._link('选择影片…', lambda: self.moviePickRequested.emit(bid)))
-        if k in ('transition', 'wait') and self.editable and self.caps_fn:
+        if k in ('transition', 'wait') and 'originalWait' not in b and self.editable and self.caps_fn:
             # 场景内整幕转场（第十一阶段）：转场节拍改方式 / 原作遮罩 / 时长；等待节拍可以就地改成原作遮罩转场
             ed = SM.StageMaskEditor(P, sc, b, picks, self.caps_fn())
             sid, bid = sc['id'], b['id']
@@ -797,6 +844,25 @@ class PropsPanel(PanelFrame):
         if self.editable and k in ('line', 'wait') and self.add_items:
             rows.append(('', self._link('＋ 添加动作…', lambda bid=b['id']: self._add_menu(bid))))
         self._section(v, f'动作（{len(acts)}）', rows)
+        tag = BC.original_tag(b) if P.data.get('originalHcb') else None
+        if tag:
+            # 原作拍：原句号 / 类型 / 未还原演出，沿用属性栏键值行，不另开面板
+            rows = []
+            join = b.get('originalJoin')
+            if isinstance(join, list) and len(join) == 2:
+                first, last = join
+                span = str(first) if first == last else f'{first}～{last}'
+                rows.append(('已删', f'第 {span} 句'))
+            elif tag[2]:
+                rows.append(('原句', f'第 {tag[2]} 句'))
+            rows.append(('类型', tag[1], 'dim' if tag[1] == '对白已跳过' else None))
+            if tag[3]:
+                rows.append(('演出', f'{tag[3]} 处暂未还原（HCB 中保留原调用，仅预览不完整）', 'warn'))
+            if BC.is_bridge_beat(b):
+                rows.append(('', '随删减范围自动更新，不能单独删除', 'dim'))
+            elif BC.is_prelude_beat(b):
+                rows.append(('', '删除所属台词时一起删除', 'dim'))
+            self._section(v, '原作', rows)
         states = self.beat_ops_fn(b['id']) if self.editable and self.beat_ops_fn and k in BO_KINDS else None
         if states:
             v.addWidget(SectionHeader('节拍操作'))
@@ -922,6 +988,8 @@ class MainWindow(QMainWindow):
         self.page = PAGE_STAGE
         self._serial = 0             # 第二十八阶段：每打开一份工程 +1（素材库 / OP·引言页据此与撤销记录判断要不要重建列表）
         self._page_rev = {}
+        self._view_sig = None        # 最近一次完整刷新后的视图签名（用于安全判定真无操作同选）
+        self._beats_sig = None       # 最近一次节拍树对应的 (serial, revision, scene_id)
         self.reports = []
         self._last_dir = ''
         self._docks_sized = False
@@ -951,6 +1019,7 @@ class MainWindow(QMainWindow):
         # 单场景试演（第四阶段）：只算时间轴上的时刻与该时刻的舞台，不改工程、不进撤销记录
         self.playback = PlaybackController(self)
         self.playback.images = lambda S: self.stage.view.images_status(self.P, self.sc(), S)
+        self.playback.snow_frame.connect(self.stage.view.advance_snow)
         self.playback.prefetch = lambda states: self.stage.view.request_prefetch(self.P, self.sc(), states)
         self.playback.nod_factor = lambda: TC.nod_gate(self._caps(), 'pixels')['factor']
         # 第二十五阶段：试演的声音（跟着上面的时间轴；只在「播放」时发声，停下 / 换位置 / 换场景 / 关窗即停）
@@ -1035,6 +1104,10 @@ class MainWindow(QMainWindow):
             return a
         m = mb.addMenu('文件(&F)')
         act(m, '打开工程…', self.open_dialog, 'Ctrl+O')
+        act(m, '导入原作选段（HCB）…', self.import_hcb,
+            tip='从游戏剧本或汉化补丁挑选一段原作台词，连同演出导入为新工程')
+        self.act_export_hcb = act(m, '导出完整 HCB…', self.export_hcb, enabled=False,
+                                  tip='检查原作衔接后，把改动写回一份完整 HCB（不覆盖原文件）')
         self.act_reload = act(m, '重新读取当前文件', self.reload, 'F5', enabled=False)
         m.addSeparator()
         self.act_save_as = act(m, '另存为…', lambda: self.save_as(), 'Ctrl+Shift+S', enabled=False,
@@ -1042,8 +1115,16 @@ class MainWindow(QMainWindow):
         self.act_save = act(m, '保存', self._save_shortcut, 'Ctrl+S', enabled=False,
                             tip='第一次＝另存为新文件；之后直接写回这次另存的那个文件。不覆盖打开的原工程文件')
         m.addSeparator()
+        prefs = QSettings('FVP', 'Studio')
+        self.exit_confirm = m.addAction('退出前显示确认窗口')
+        self.exit_confirm.setCheckable(True)
+        self.exit_confirm.setChecked(prefs.value('confirmExit', True, type=bool))
+        self.exit_confirm.toggled.connect(lambda checked: prefs.setValue('confirmExit', checked))
         act(m, '退出', self.close, 'Ctrl+Q')
         m = mb.addMenu('编辑(&E)')
+        self.act_hcb_range = act(m, '原作选段处理…', self.edit_hcb_range, enabled=False)
+        self.act_batch_del = act(m, '批量删除节拍…', lambda: self.batch_delete_beats(), enabled=False,
+                                 tip='选择首末原作台词批量删除（包含两端，自动处理附属过场与衔接，可一次撤销）')
         self.act_undo = act(m, '撤销', self.undo, 'Ctrl+Z', enabled=False)
         self.act_redo = act(m, '重做', self.redo, 'Ctrl+Y', enabled=False)
         self.act_redo.setShortcuts([QKeySequence('Ctrl+Y'), QKeySequence('Ctrl+Shift+Z')])
@@ -1242,6 +1323,28 @@ class MainWindow(QMainWindow):
         box.exec()
 
     # ---- 打开
+    def accept_hcb(self, loaded, path):
+        if not self._accept(*loaded, path.name):
+            return False
+        self._last_dir = str(path.parent)
+        self.set_page(PAGE_STAGE)
+        return True
+
+    def import_hcb(self):
+        if self.interactive and self._draft_ok('导入原作选段'):
+            import desktop_original
+            desktop_original.open_range(self)
+
+    def export_hcb(self):
+        if self.interactive and self.P and self._draft_ok('导出完整 HCB'):
+            import desktop_original
+            desktop_original.export_range(self)
+
+    def edit_hcb_range(self):
+        if self.interactive and self.P and self._draft_ok('处理原作选段'):
+            import desktop_original
+            desktop_original.edit_range(self)
+
     def open_dialog(self):
         start = self._last_dir or (os.path.dirname(self.P.path) if self.P and self.P.path else os.path.expanduser('~'))
         path, _ = QFileDialog.getOpenFileName(self, '打开工程', start, 'FVP 剧本工坊工程 (*.json);;所有文件 (*)')
@@ -1303,9 +1406,22 @@ class MainWindow(QMainWindow):
             self.protected.add(P.path)
         self.picks, self.last_scene = {}, {}
         self.scene_id = self.beat_id = self.action_id = None
+        self._view_sig = None
+        self._beats_sig = None
         self.scenes.set_project(P)
         self.st_source.setText(f'母本：{M.GAMES[P.source]["name"]}')
         self.act_reload.setEnabled(bool(P.path))
+        self.act_export_hcb.setEnabled(bool(P.data.get('originalHcb')))
+        self.act_hcb_range.setEnabled(self.act_export_hcb.isEnabled())
+        self.act_batch_del.setEnabled(BC.is_supported(P.data))
+        if self.act_export_hcb.isEnabled():
+            from desktop_original import supported
+            recast = supported(P.data)
+            self.act_hcb_range.setText('原作立绘换人…' if recast else '原作选段处理…')
+            tip = ('把原作立绘角色整段换成别的角色，并对应服装、姿势与表情' if recast
+                   else '选一段原作台词：跳过其中对白，或让某名角色在区间内隐藏')
+            self.act_hcb_range.setToolTip(tip)
+            self.act_hcb_range.setStatusTip(tip)
         self.timeline.set_editable(True)
         self.props.set_editable(True)
         for a in (self.act_add_line, self.act_add_wait, self.act_add_transition, self.act_save_as, self.act_save):
@@ -1317,6 +1433,11 @@ class MainWindow(QMainWindow):
         self._update_edit_state()
 
     def _show_no_project(self):
+        self.act_export_hcb.setEnabled(False)
+        self.act_hcb_range.setEnabled(False)
+        self.act_batch_del.setEnabled(False)
+        self._view_sig = None
+        self._beats_sig = None
         self.scenes.clear()
         self.beats.clear('')
         self.timeline.show_message('尚未打开工程 · 文件 → 打开工程（Ctrl+O）')
@@ -1445,20 +1566,70 @@ class MainWindow(QMainWindow):
             sid = self.last_scene.get(chapter_id)
             self.select_scene(sid if sid in ch['scenes'] else ch['scenes'][0])   # 记下的场景已移到别章＝本章第一个场景
 
+    def _make_view_sig(self, sid, beat_id, action_id, picks_items=None):
+        if picks_items is None:
+            picks_items = tuple(sorted(self.picks.items()))
+        return (
+            self._serial,
+            self.session.revision if self.session else -1,
+            sid,
+            beat_id,
+            action_id,
+            picks_items,
+            self.page,
+            self.props.editable,
+            getattr(self.P, 'target_vp', None) if self.P else None,
+            getattr(self.P, 'target_base', None) if self.P else None,
+            id(self.scenes._ch),
+        )
+
+    def _is_same_selection_noop(self, sid, beat_id, action_id, ch, picks_items):
+        if self._view_sig is None or self.playback.active:
+            return False
+        v = self.stage.view
+        if v._overlay is not None or v._args is None or v._pending:
+            return False
+        if self.scenes._ch is not ch:
+            return False
+        if self.props.draft_problem() or self.props.action_pending():
+            return False
+        try:
+            if self.props.editor is not None and self.props.editor.document().isModified():
+                return False
+        except RuntimeError:
+            pass
+        return self._view_sig == self._make_view_sig(sid, beat_id, action_id, picks_items)
+
     def select_scene(self, sid, beat_id=None, action_id=None, announce=True):
         if not self.P or sid not in self.P.scenes:
             return
         if not self._draft_ok('切换场景'):
             return
-        prev = self.P.chapter_of(self.scene_id) if self.scene_id else None
-        self.scene_id = sid
         ch = self.P.chapter_of(sid)
+        sc = self.P.scenes[sid]
+        if beat_id:
+            test_picks = dict(self.picks)
+            self.P.reveal_picks(sc, beat_id, test_picks)
+            picks_items = tuple(sorted(test_picks.items()))
+        else:
+            test_picks = None
+            picks_items = tuple(sorted(self.picks.items()))
+        if self._is_same_selection_noop(sid, beat_id, action_id, ch, picks_items):
+            self.last_scene[ch['id']] = sid
+            return
+        prev = self.P.chapter_of(self.scene_id) if self.scene_id else None
+        rev = self.session.revision if self.session else -1
+        beats_sig = (self._serial, rev, sid)
+        same_scene_tree = (self._beats_sig == beats_sig and self.scene_id == sid)
+        self.scene_id = sid
         self.last_scene[ch['id']] = sid
         self.beat_id, self.action_id = beat_id, action_id
-        if beat_id:
-            self.P.reveal_picks(self.sc(), beat_id, self.picks)
+        if test_picks is not None:
+            self.picks.update(test_picks)
         self.scenes.show_chapter(self.P, ch, sid)
-        self.beats.show_scene(self.P, self.sc())
+        if not same_scene_tree:
+            self.beats.show_scene(self.P, sc)
+            self._beats_sig = beats_sig
         self._refresh_views()
         if announce and prev is not None and prev is not ch:
             self.flash(f'已切换到 {ch["title"]}（第 {self.P.chapter_index(ch) + 1} / {len(self.P.chapters)} 章）')
@@ -1471,8 +1642,19 @@ class MainWindow(QMainWindow):
         sc = self.sc()
         if beat_id and not self.P.beat(sc, beat_id):
             return
+        ch = self.P.chapter_of(self.scene_id)
+        if beat_id:
+            test_picks = dict(self.picks)
+            self.P.reveal_picks(sc, beat_id, test_picks)
+            picks_items = tuple(sorted(test_picks.items()))
+        else:
+            test_picks = None
+            picks_items = tuple(sorted(self.picks.items()))
+        if self._is_same_selection_noop(self.scene_id, beat_id, action_id, ch, picks_items):
+            return
         self.beat_id, self.action_id = beat_id, action_id
-        self.P.reveal_picks(sc, beat_id, self.picks)
+        if test_picks is not None:
+            self.picks.update(test_picks)
         self._refresh_views()
 
     def _refresh_views(self, rebuild_props=True):
@@ -1505,6 +1687,7 @@ class MainWindow(QMainWindow):
             self._refresh_export()
         self._refresh_pages()
         self._refresh_crumbs(b, a)
+        self._view_sig = self._make_view_sig(self.scene_id, self.beat_id, self.action_id) if rebuild_props else None
 
     def _refresh_stage(self):
         """选中节拍（或开场布置）的静止画面；不动右栏。"""
@@ -1602,6 +1785,8 @@ class MainWindow(QMainWindow):
     def _on_play_enter(self, sid):
         """连播进入了场景 sid：章节 / 场景列表、节拍栏、右栏、时间轴、位置跟着换（不走 select_scene，不停下试演）；
         溶解先留下旧画面；声音按 apEnter 延续；挡住旧场景下一帧的图像记录作废。"""
+        self._view_sig = None
+        self._beats_sig = None
         pb = self.playback
         if pb.tx is not None and pb.tx.get('type') == 'dissolve':
             self.stage.view.take_snapshot()
@@ -1630,6 +1815,7 @@ class MainWindow(QMainWindow):
             self.timeline.set_transport('', 0, 0)
             self._refresh_stage()
             return
+        self._view_sig = None
         word = {'playing': '播放中', 'loading': '读取中', 'hold': '等待点击', 'voice': '等配音', 'choice': '等待选择',
                 'paused': '已暂停', 'stopped': '已停下', 'ended': '播完'}.get(pb.status, '')
         overlay = {'stamp': f'试演 · {word}', 'hint': pb.message if pb.status in ('hold', 'loading', 'voice') else ''}
@@ -1731,12 +1917,15 @@ class MainWindow(QMainWindow):
 
     def _after_edit(self, beat_id, action_id=None, rebuild_props=True):
         """改动之后刷新所有视图；场景列表与节拍树里的拍数、文字也跟着更新。"""
+        self._view_sig = None
+        self._beats_sig = None
         self.beat_id, self.action_id = beat_id, action_id
         if beat_id:
             self.P.reveal_picks(self.sc(), beat_id, self.picks)
         self.scenes._ch = None
         self.scenes.show_chapter(self.P, self.P.chapter_of(self.scene_id), self.scene_id)
         self.beats.show_scene(self.P, self.sc())
+        self._beats_sig = (self._serial, self.session.revision if self.session else -1, self.scene_id)
         self._refresh_views(rebuild_props)
         self._update_issues()
         self._update_edit_state()
@@ -2074,6 +2263,8 @@ class MainWindow(QMainWindow):
         if aid and P.find_action(P.scenes[sid], aid)[0] is None:
             aid = None
         self.scenes.set_project(P)
+        self._view_sig = None
+        self._beats_sig = None
         self.scene_id = None
         self.select_scene(sid, bid, aid, announce=False)
         if self.page == PAGE_FLOW:
@@ -2472,9 +2663,23 @@ class MainWindow(QMainWindow):
         box.deleteLater()
         return ok
 
+    def batch_delete_beats(self, anchor_beat_id=None):
+        """原作选段批量删除节拍入口（菜单 / 右键 / 右栏共用）。"""
+        return BC.open_batch_delete(self, anchor_beat_id)
+
     def beat_op(self, op, beat_id):
         """按节拍 ID 做「上移 / 下移 / 删除」（一条撤销记录）。要换选择而右栏有还没应用的修改＝不做（不自动应用、不丢掉）；
         计划时检查一次，写入时（guard）在写入后的场景上再检查一次；拒绝 / 取消＝工程、撤销记录、ID 都不变。"""
+        if op == BO.BATCH_DEL_OP:
+            if not self.session or not self.scene_id:
+                return None
+            sc = self.sc()
+            if self.P.beat(sc, beat_id) is None:
+                self.flash('没有操作：这个节拍已经不存在。', 'warn')
+                return None
+            if (self.beat_id, self.action_id) != (beat_id, None) and not self._select_for_menu(beat_id, None):
+                return None
+            return True if self.batch_delete_beats(beat_id) else None
         if not self.session or not self.scene_id or op not in BO.OPS:
             return None
         sc = self.sc()
@@ -2493,11 +2698,17 @@ class MainWindow(QMainWindow):
         if op == 'del' and not self._confirm_delete(plan):
             self.flash('已取消：没有删除节拍（工程没有变化）。')
             return None
+        if op == 'del' and plan.get('original_cut'):
+            return True if BC.commit_cut(
+                self, [beat_id], label=plan['label'], raise_on_error=False, show_warning=True
+            ) else None
         self._stop_play()
         guard = BO.make_guard(self.P, dict(self.picks), self._caps())
         before = dict(self.picks)
         gone = self._subtree_choices([self.P.beat(sc, beat_id)]) if op == 'del' else []
-        if op == 'del':
+        if 'group' in plan:
+            ok = BO.commit_group(self.session, self.scene_id, plan, guard)
+        elif op == 'del':
             ok = self.session.delete_beat(self.scene_id, beat_id, plan['label'], (beat_id, None), (plan['sel_after'], None), guard=guard)
         else:
             ok = self.session.move_beat(self.scene_id, beat_id, -1 if op == 'up' else 1, plan['label'], (beat_id, None),
@@ -2780,6 +2991,9 @@ class MainWindow(QMainWindow):
         当前工程、保存状态与撤销记录都不变；正在生成 / 结果待确认时不再发送；不能生成时写明原因（不代选编码 / 入口）。"""
         if not self.session or not self.scene_id or kind not in ('scene', 'chapter'):
             return
+        if self.P.data.get('originalHcb'):
+            self.export_hcb()
+            return
         if self.exporter.busy() or self.lp_prep.busy():
             self.flash('上一次生成还在进行（或本地 PNG 还在准备）：先等它结束（或点「确认后端状态」）。', 'warn', 10000)
             return
@@ -2847,20 +3061,21 @@ class MainWindow(QMainWindow):
         b = self.P.beat(sc, bid)
         if b is None:
             return
+        kind = '定时等待' if 'originalWait' in b else '转场'
         plan = SM.plan_beat(self.P, sc, self.picks, b, edits, self._caps())
         if not plan['ok']:
             self.props.reject_action(plan['why'], plan['field'])
-            self.flash(f'转场没有修改：{plan["why"]}', 'warn', 15000)
+            self.flash(f'{kind}没有修改：{plan["why"]}', 'warn', 15000)
             self._update_edit_state()
             return
         if not plan['changes'] and not plan['act_changes']:
-            self.flash('转场没有变化（没有记入撤销）。')
+            self.flash(f'{kind}没有变化（没有记入撤销）。')
             return
         self._stop_play()
         changed, why = self.session.edit_beat(sid, bid, plan['changes'], plan['act_changes'], plan['label'], sel=(bid, None))
         if why:
             self.props.reject_action(why)
-            self.flash(f'转场没有修改：{why}', 'warn', 15000)
+            self.flash(f'{kind}没有修改：{why}', 'warn', 15000)
             return
         if changed and sid == self.scene_id:
             self._after_edit(bid, None)
@@ -2869,6 +3084,7 @@ class MainWindow(QMainWindow):
     def _on_caps(self):
         """后端能力读好 / 读不到：镜头面板的倍率范围、移动 / 缩放 / 景深的同拍说明、CG 转场与点头、原作遮罩的能力按新的约定重画
         （不改工程；有还没应用的修改时不重建面板）。测试副本页按新的能力重写能不能生成。"""
+        self._view_sig = None
         if self.page == PAGE_EXPORT:
             self._refresh_export()
         self._refresh_pages()
@@ -2957,11 +3173,38 @@ class MainWindow(QMainWindow):
         self._refresh_pages()
 
     # ---- 未保存的修改与另存为
-    def _confirm_unsaved(self, what):
-        """有未保存修改时问：另存为 / 放弃 / 取消。另存失败或取消＝不继续，修改保留。"""
+    def _confirm_unsaved(self, what, *, exiting=False):
+        """先处理草稿，再确认退出或处理未保存修改。取消、保存失败都留在当前工程。"""
         if not self._draft_ok(what):
             return False
-        if not self.session or not self.session.dirty:
+        dirty = bool(self.session and self.session.dirty)
+        if exiting and self.interactive:
+            if self.exit_confirm.isChecked():
+                menu = EXIT.load_menu()
+                if menu:
+                    # 对话框留给 closeEvent：选「是」等确认音放完再关，选「否」等取消音放完再删除
+                    self._exit_dialog = EXIT.ExitDialog(self, menu, self.exit_confirm, self.audio.enabled)
+                    if not self._exit_dialog.exec():
+                        return False
+                    if not dirty:
+                        return True
+            elif not dirty:
+                return True
+            box = QMessageBox(QMessageBox.Icon.Question, '退出 Studio',
+                              '工程还有未保存的修改，要保存后退出吗？' if dirty else '确定要退出 Studio 吗？',
+                              QMessageBox.StandardButton.NoButton, self)
+            save = box.addButton('保存并退出', QMessageBox.ButtonRole.AcceptRole) if dirty else None
+            leave = box.addButton('放弃修改并退出' if dirty else '退出',
+                                  QMessageBox.ButtonRole.DestructiveRole if dirty else QMessageBox.ButtonRole.AcceptRole)
+            stay = box.addButton('继续编辑', QMessageBox.ButtonRole.RejectRole)
+            box.setDefaultButton(stay)
+            box.setEscapeButton(stay)
+            box.exec()
+            clicked = box.clickedButton()
+            if save is not None and clicked is save:
+                return self._save_shortcut()
+            return clicked is leave
+        if not dirty:
             return True
         n = max(1, len(self.session.dirty_scenes - {E.PROJECT_KEY}))
         if self.interactive:
@@ -3118,9 +3361,24 @@ class MainWindow(QMainWindow):
         return '、'.join(why)
 
     def closeEvent(self, e):
+        if getattr(self, '_close_ready', False):     # 渐隐结束后的那次关闭
+            e.accept()
+            return
+        if getattr(self, '_close_fade', None) is not None or getattr(self, '_asking_exit', False):
+            e.ignore()                                # 确认中或渐隐中：重复的关闭 / Ctrl+Q 不再弹第二个窗口
+            return
         if self.playback.playing:
             self.playback.pause('关闭窗口前已暂停试演')
-        if self._confirm_unsaved('关闭窗口'):
+        self._exit_dialog = None
+        self._asking_exit = True
+        try:
+            ok = self._confirm_unsaved('关闭窗口', exiting=True)
+        finally:
+            self._asking_exit = False
+        dialog, self._exit_dialog = self._exit_dialog, None
+        if not ok and dialog is not None:
+            dialog.dispose_later()                    # 选「否」或之后取消保存：等按键音放完再删除
+        if ok:
             # 本地 PNG 暂存目录的保留原因：先在任何取消 / 关闭之前记下（不先取消再说没有任务）
             hold = self._stage_hold()
             # 停止计时器；之后到达的图像回应不再重画已关闭的画面
@@ -3139,10 +3397,18 @@ class MainWindow(QMainWindow):
             self.exporter.shutdown()  # 不再读测试副本的进度（后端的生成照常，不声称已取消）
             # 最后才处理暂存目录：有保留原因或未能核实都保留，路径留在回执里
             self.stage_receipt = self.store.close(hold)
-            e.accept()
+            if self.interactive:
+                # 保存或放弃修改后才渐隐。原作确认音由对话框保留到播放完毕。
+                self._close_fade = EXIT.CloseFade(self, dialog, self._finish_close)
+                e.ignore()
+            else:
+                e.accept()                            # 非交互窗口直接关闭
         else:
-            self.flash('没有关闭：未保存的修改仍在。', 'warn', 12000)
             e.ignore()
+
+    def _finish_close(self):
+        self._close_ready = True
+        self.close()
 
     # ---- 拖放打开
     def dragEnterEvent(self, e):

@@ -40,8 +40,10 @@ def _trace(flow, address, arguments):
     return result
 
 
-def _discover(document):
-    spans = {s.start: s for s in _function_spans(document)}
+def _discover(document, *, functions=None):
+    if functions is None:
+        functions = _function_spans(document)
+    spans = {s.start: s for s in functions}
     configs = [s for s in spans.values() if s.args == 1 and s.locals == 0
                and 'Snow' in s.syscalls and 'PrimSetSnow' in s.syscalls
                and set(s.syscalls) <= {'Snow', 'PrimSetSnow', 'PrimSetNull', 'GraphLoad'}]

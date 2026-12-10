@@ -10,7 +10,7 @@ from dataclasses import dataclass
 import hashlib
 import struct
 
-from .hoshimemo_scene_hook import _call, _push_global, _pop_global
+from .hoshimemo_scene_hook import HOSHIMEMO_SCENE_HOOK_ABI, _call, _syscall, _push_global, _pop_global
 from .native_cg_snapshot_storage import NativeCGSnapshotStorage
 from .native_cg_thread_handoff import NativeCGThreadHandoff, _instruction_signature, _instruction_matches
 from .native_read_session import instruction_offsets
@@ -43,7 +43,17 @@ class NativeCGOriginalGraphJournal:
                        for name in observed_syscalls)):
             raise ValueError("原剧情画面记录入口不属于本目标的系统调用表。")
         self.handoff,self.storage = handoff,storage
-        self.observed_syscalls = frozenset(('GraphLoad',*observed_syscalls))
+        self.observed_syscalls = frozenset(('GraphLoad', *observed_syscalls))
+        self.title_exit_site = None
+        if handoff.analysis.source_sha256 == HOSHIMEMO_SCENE_HOOK_ABI.clean_source_sha256:
+            # The title-menu routine at 0x37967 ends the old story thread.
+            # Only its original literal ThreadExit(0) releases these names.
+            site = 0x37C4F
+            exit_id, arity = handoff.table['ThreadExit']
+            call_bytes = _encode_push(0, handoff.source.encoding) + _syscall(exit_id)
+            if (arity == 1 and handoff.source_bytes[site-2:site+3] == call_bytes
+                    and handoff.analysis.original_bytes[site-2:site+3] == call_bytes):
+                self.title_exit_site = site
         self.graphs = tuple(sorted(graphs))
         self._graphs = self.graphs
         self.functions,self.literals,self.signatures = {},{},{}
@@ -51,7 +61,8 @@ class NativeCGOriginalGraphJournal:
         observed_ids = {handoff.table[name][0] for name in self.observed_syscalls}
         boundaries = instruction_offsets(handoff.analysis)
         for address,span in handoff.spans.items():
-            if not any(i.mnemonic == "syscall" and i.operands["id"] in observed_ids for i in span.instructions):
+            if not any(i.mnemonic == 'syscall' and (i.operands['id'] in observed_ids
+                       or i.offset == self.title_exit_site) for i in span.instructions):
                 continue
             if any(i.mnemonic in {"jmp","jz"} and i.operands["target"] not in boundaries
                    for i in span.instructions):
@@ -119,6 +130,12 @@ class NativeCGOriginalGraphJournal:
                 or tuple((r['offset'],r['target'],r['expected']) for r in self.calls) != self._calls):
             raise ValueError("原剧情图像记录的变量或原始调用映射已经变化。")
 
+    def _reset_global_ids(self):
+        ids = [self.pause_slot]
+        for row in self.slots.values():
+            ids.extend((row['resource'], row['known']))
+        return ids
+
     def _prepare_recorders(self,base,*,tint_flags=None):
         """Append native-call wrappers; subclasses may add visual recorders."""
         h = self.handoff
@@ -159,8 +176,18 @@ class NativeCGOriginalGraphJournal:
                         +b'\x03'+struct.pack('<H',graph_id))
             to(unknown,len(code))
         code.extend(b'\x04')
-        return code,dict(recorder_entry=recorder,restore_entry=restore,
-            syscall_recorders={'GraphLoad':dict(id=graph_id,args=2,entry=recorder)})
+        recorders = {'GraphLoad':dict(id=graph_id,args=2,entry=recorder)}
+        if self.title_exit_site is not None:
+            # Release recorded resource names while the original story thread
+            # still owns them. A subsequent New Game will record its own names.
+            exit_id = h.table['ThreadExit'][0]
+            entry = base + len(code)
+            code.extend(b'\x01\x01\0')
+            for gid in self._reset_global_ids():
+                code.extend(b'\x08' + _pop_global(gid))
+            code.extend(b'\x10\xfe' + _syscall(exit_id) + b'\x14\x05')
+            recorders['ThreadExit'] = dict(id=exit_id, args=1, entry=entry, site=self.title_exit_site)
+        return code,dict(recorder_entry=recorder,restore_entry=restore,syscall_recorders=recorders)
 
     def prepare(self,base,*,callback_routes=None,hook_offset=None):
         self.validate()
@@ -176,12 +203,18 @@ class NativeCGOriginalGraphJournal:
         code,recorder_report = self._prepare_recorders(base)
         recorder_routes = {row['id']:row['entry'] for row in recorder_report['syscall_recorders'].values()}
         entries,offsets,cursor = {},{},base+len(code)
+        recorder_sites = {row['id']:row['site'] for row in recorder_report['syscall_recorders'].values()
+                          if 'site' in row}
+        def recorded(item):
+            return (item.mnemonic == 'syscall' and item.operands['id'] in recorder_routes
+                    and recorder_sites.get(item.operands['id'], item.offset) == item.offset)
+
         for address,span in self.functions.items():
             entries[address] = cursor
             for item in span.instructions:
                 offsets[item.offset] = cursor
                 cursor += (5 if item.offset==hook_offset else 0)
-                cursor += 5 if item.mnemonic=='syscall' and item.operands['id'] in recorder_routes else len(self.literals[item.offset])
+                cursor += 5 if recorded(item) else len(self.literals[item.offset])
         if cursor >= 2**31:
             raise ValueError("原剧情图像记录库超出原生有符号地址范围。")
         for address,span in self.functions.items():
@@ -189,7 +222,7 @@ class NativeCGOriginalGraphJournal:
                 if item.offset==hook_offset:
                     code.extend(b'\x06'+struct.pack('<I',offsets[item.offset]+5))
                 raw = self.literals[item.offset]
-                if item.mnemonic=='syscall' and item.operands['id'] in recorder_routes:
+                if recorded(item):
                     raw = _call(recorder_routes[item.operands['id']])
                 elif item.mnemonic in {'jmp','jz'}:
                     target = item.operands['target']
@@ -222,6 +255,7 @@ class NativeCGOriginalGraphJournal:
             native_function_count=len(self.functions),verified_translation_overlays=deepcopy(self.overlays),
             native_argument_forwarding=True,known_Nil_unload_distinct_from_unobserved=True,
             unknown_slots_skipped_not_assumed_empty=True,requests_recorded_after_native_return=True,
+            title_menu_journal_reset_site=self.title_exit_site,
             observed_requests_are_not_successful_load_proof=True,
             overlay_tail_GraphLoad_coverage_proven=False,engine_load_commit_semantics_bound=False,
             primitive_properties_and_parent_groups_restored=False,animated_parts_restored=False,

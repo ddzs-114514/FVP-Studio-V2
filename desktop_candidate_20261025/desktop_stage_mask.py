@@ -70,6 +70,16 @@ def plan_beat(P, sc, picks, b, edits, caps=None, T=None):
     kind = b.get('kind')
     if kind not in ('wait', 'transition'):
         return _fail('只有转场节拍与等待节拍可以在这里设置整幕转场')
+    if 'originalWait' in b:
+        if edits.keys() - {'dur'}:
+            return _fail('此处只能调整原作等待时长。', 'dur')
+        dur, why = A._int_in(edits.get('dur', b['dur']), 1, 60000, '等待时长', ' ms')
+        if why:
+            return _fail(why, 'dur')
+        return dict(ok=True, why='', field='', changes=[] if dur == b['dur'] else [('dur', dur)],
+                    act_changes=[], label='修改等待时长')
+    if 'originalFade' in b and edits.get('method', b.get('method')) != b.get('method'):
+        return _fail('此处沿用原作淡入淡出方式，可以调整时长。', 'method')
     m0 = b.get('method') if kind == 'transition' else ''
     m = edits.get('method', m0) or ''
     changes, act_changes = [], []
@@ -110,7 +120,8 @@ def plan_beat(P, sc, picks, b, edits, caps=None, T=None):
         if 'mask' in b:
             changes.append(('-mask', None))
         if 'dur' in edits:
-            d, why = A._int_in(edits['dur'], M.TX_MIN, M.TX_MAX, '时长', ' ms')
+            lo, hi = (1, 60000) if b.get('originalPrelude') else (M.TX_MIN, M.TX_MAX)
+            d, why = A._int_in(edits['dur'], lo, hi, '时长', ' ms')
             if why:
                 return _fail(why, 'dur')
             if not M.num_eq(b.get('dur'), d):
@@ -174,6 +185,7 @@ class StageMaskEditor(CN._Panel):
             if why:
                 mc.model().item(mc.count() - 1).setEnabled(False)
                 mc.setItemData(mc.count() - 1, why, Qt.ItemDataRole.ToolTipRole)
+        mc.setEnabled('originalFade' not in b)
         mc.activated.connect(lambda _i: self._on_method())
         self._w['method'] = mc
         kc = A._Combo()
@@ -265,7 +277,8 @@ class StageMaskEditor(CN._Panel):
         g = self.gate
         self.mask_note.setText('' if m != 'mask' else (g['mask_why'] or g['why'] if g['state'] != 'ok' or g['mask_why'] else
                                '缩略图是原作遮罩图本身；名称不代表方向，也不代表游戏里的转场画面已核对。'))
-        self.dur_hint.setText('' if not m else f'{M.TX_MIN}～{M.TX_MAX} ms')
+        native = self.b.get('originalPrelude') and m != 'mask'
+        self.dur_hint.setText('' if not m else '1～60000 ms' if native else f'{M.TX_MIN}～{M.TX_MAX} ms')
         bgs = fading_bgs(self.b)
         while self.bg_box.count():
             it = self.bg_box.takeAt(0)

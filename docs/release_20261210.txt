@@ -1,0 +1,25 @@
+FVP Studio V2 0.2.6 — 2026-12-10
+
+Desktop HCB editing
+- Select a range of dialogue from a supported original script and import it
+  into the timeline. Review the report for effects that could not be mapped.
+- Edit supported dialogue, portraits, expressions, movement and audio. Copy,
+  reorder or remove beats within supported ranges. Export the complete HCB
+  to a separate directory. Some translated text edits also produce patch.dat.
+- The desktop Agent interface exposes HCB operations. See FVP_STUDIO_AGENT.md.
+
+Preview
+- Improve initial indexing and native asset loading. Reconstruct time-dependent
+  backgrounds, transitions, camera moves, portrait motion and layered illustrations.
+- Keep active layers moving across image changes, preserve per-layer pivots and
+  apply scripted loop exits, fades and cleanup in order.
+
+Limits and verification
+- Supported edits vary by script and version. A blank beat without an original
+  source cannot be written back. Some effects can only be preserved unchanged.
+  Check edits in a separate game copy before using them with existing saves.
+- All 76 changed Python modules compiled. The isolated backend import test and
+  desktop HCB module imports passed. No full regression or game run was performed
+  for this publication.
+- The web editor is unchanged. No game assets, scripts from games, local projects,
+  private bindings, test copies or preview captures are included.

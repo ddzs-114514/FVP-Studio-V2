@@ -31,7 +31,12 @@ ADD_LABEL = {'bg': '切换背景', 'bgblur': '背景模糊', 'cg': '显示 CG', 
 
 
 def is_extra(a):
-    return M.is_obj(a) and a.get('type') in EXTRA_TYPES and M.is_obj(a.get('p'))
+    return (M.is_obj(a) and M.is_obj(a.get('p')) and (a.get('type') in EXTRA_TYPES
+            or (a.get('type') == 'tint' and 'originalActorColor' in a)
+            or (a.get('type') == 'stageFx' and 'originalOverlay' in a)
+            or (a.get('type') == 'stageFx' and 'originalShake' in a and a['p'].get('effect') == 'shake')
+            or (a.get('type') == 'stageFx' and 'originalLight' in a and a['p'].get('effect') == 'halo'
+                and a['p'].get('images') != ['EF_e08_C'])))
 
 
 # ---------------------------------------------------------------- 素材选项（只列本工程已登记的）
@@ -308,6 +313,27 @@ def form_for(P, sc, b, a):
     vals = {'p.' + k: v for k, v in q.items()}
     vals['dur'], vals['curve'] = a.get('dur'), a.get('curve')
     curve = F('curve', '节奏', 'combo', opts=list(M.CURVE_LABEL.items()), enabled=lambda v: (v.get('dur') or 0) > 0)
+    if ty == 'tint':
+        return [F('p.' + k, label, 'int', lo=0, hi=200, suffix='%') for k, label in zip('rgb', '红绿蓝')], vals
+    if ty == 'stageFx' and 'originalOverlay' in a:
+        fields = [F('dur', '入场时长' if q['op'] == 'start' else '退场时长',
+                    'int', lo=1, hi=6000, step=50, suffix=' ms')]
+        if q['effect'] == 'lightPlane' and q['op'] == 'start':
+            fields.append(F('p.pulse', '循环缩放', 'combo', opts=[(True, '开启'), (False, '关闭')]))
+        return fields, vals
+    if ty == 'stageFx' and q['effect'] == 'shake':
+        return [F('p.axis', '方向', 'combo', opts=list(enumerate(M.SHAKE_DIR))),
+                F('p.intensity', '强度', 'combo', opts=list(enumerate(('轻', '中', '强', '极强')))),
+                F('p.cycles', '次数', 'int', lo=1, hi=100),
+                F('p.stepMs', '单步', 'int', lo=1, hi=500, suffix=' ms'),
+                F('p.decay', '', 'check', text='逐次减弱')], vals
+    if ty == 'stageFx':
+        fields = [F('dur', '渐入' if q['op'] == 'start' else '渐出', 'int',
+                    lo=1, hi=A.DUR_RANGE[1], step=50, suffix=' ms')]
+        if q['op'] == 'start':
+            fields.extend([F('p.pulse', '循环缩放', 'combo', opts=[(True, '开启'), (False, '关闭')]),
+                           F('p.additive', '叠加方式', 'combo', opts=[(False, '正常'), (True, '加亮')])])
+        return fields, vals
     if ty == 'sway':
         ax = lambda v: M.SWAY_AX.get(v['p.axis']) or M.SWAY_AX['r']  # noqa: E731
         fields = [F('p.axis', '方式', 'combo', opts=list(M.SWAY_LABEL.items())),
@@ -328,6 +354,9 @@ def form_for(P, sc, b, a):
     if ty == 'cgexit':
         return [F('p.color', '退场颜色', 'combo', opts=[('black', '黑'), ('white', '白')])], vals
     if ty == 'cgxf':
+        if a.get('originalCgFrame') is not None:
+            curve = F('curve', '节奏', 'combo', opts=[*M.CURVE_LABEL.items(), (4, '原作缓入缓出')],
+                      enabled=lambda v: (v.get('dur') or 0) > 0)
         return [F('p.s', '缩放', 'int', lo=10, hi=1000, suffix=' %'), F('p.x', 'X', 'int', lo=-4000, hi=4000),
                 F('p.y', 'Y', 'int', lo=-4000, hi=4000), F('dur', '运动', 'int', lo=0, hi=A.DUR_RANGE[1], step=100, suffix=' ms'),
                 curve], vals
@@ -341,7 +370,11 @@ def form_for(P, sc, b, a):
         if ty == 'bgm':
             vals.setdefault('p.fadeInMs', 0)
             fields.append(F('p.fadeInMs', '新曲淡入', 'int', lo=0, hi=M.AU_DUR_MAX, step=100, suffix=' ms', enabled=plays))
-        fields.append(F('dur', '切换 / 停止', 'int', lo=0, hi=M.AU_DUR_MAX, step=100, suffix=' ms',
+        bound = 'originalAudioFade' in a and bool(P.data.get('originalHcb'))
+        label = ('淡入' if q['op'] == 'play' else '淡出') if bound else '切换 / 停止'
+        sakura_stop = bound and ty == 'bgm' and P.data['originalHcb'].get('sourceId') == 'sakura'
+        fields.append(F('dur', label, 'int', lo=2000 if sakura_stop else 0,
+                        hi=M.ORIGINAL_AUDIO_MAX if bound else M.AU_DUR_MAX, step=100, suffix=' ms',
                         enabled=lambda v: v['p.op'] != 'keep'))
         return fields, vals
     return [], vals
@@ -464,6 +497,8 @@ def plan_form_edit(P, sc, picks, aid, edits, caps=None, pre=()):
         vals['curve'] = a.get('curve')
     vals.update({k: v for k, v in edits.items() if k != '_kind'})
     ty = a['type']
+    if 'originalShake' in a:
+        vals['dur'] = vals['p.cycles'] * vals['p.stepMs'] * 4
     if ty in AUDIO_TYPES:
         if not _plays(vals['p.op']):
             vals['p.asset'], vals['p.loop'] = None, False

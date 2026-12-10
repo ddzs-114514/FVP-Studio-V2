@@ -230,6 +230,7 @@ class NativeCGThreadHandoff:
         if type(base) is not int or not len(self.source_bytes) <= base < 2**31:
             raise ValueError("CG 回调副本必须追加在当前脚本之后。")
         recorder_routes = {}
+        recorder_sites = {}
         if graph_load_recorder is not None:
             if (not isinstance(graph_load_recorder,dict)
                     or graph_load_recorder.get('source_sha256') != self.source.source_sha256
@@ -244,8 +245,11 @@ class NativeCGThreadHandoff:
                         or not len(self.source_bytes) <= row['entry'] < base):
                     raise ValueError("CG 回调的画面记录入口不属于当前脚本。")
                 recorder_routes[row['id']] = row['entry']
+                if 'site' in row:
+                    recorder_sites[row['id']] = row['site']
         def raw_for(ins):
-            if ins.mnemonic=='syscall' and ins.operands['id'] in recorder_routes:
+            if (ins.mnemonic == 'syscall' and ins.operands['id'] in recorder_routes
+                    and recorder_sites.get(ins.operands['id'], ins.offset) == ins.offset):
                 return b'\x02'+struct.pack('<I',recorder_routes[ins.operands['id']])
             return self.literals[ins.offset]
         entries, offsets, address = {}, {}, base

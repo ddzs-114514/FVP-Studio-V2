@@ -1,29 +1,46 @@
 {
   "schema": "fvp-gui-public-preview/1",
-  "date": "2026-11-30",
+  "date": "2026-12-10",
   "backend_included": true,
   "upload_ready": true,
   "package_scope": "gui_and_early_backend",
   "repository_visibility": "public",
   "license": "GPL-3.0-or-later",
   "backend_publication_audit_complete": true,
-  "backend_version": "0.2.5",
-  "release_input_sha256": "47e221624dc37a49021065cf3906e73efa421c10cca2291e9a81d01c4489fe5f",
-  "release_input_digest_scope": "sorted relative-path to SHA256 map of explicitly frozen product inputs before publication adaptations",
+  "backend_version": "0.2.6",
   "validation": {
-    "frozen_product_inputs_verified": 322,
-    "syntax_dependency_and_sanitization_audit": true,
+    "scope": "0.2.6 public source update against cc6c147",
     "smoke_tests_run": false,
     "regression_suite_run": false,
-    "historical_tests_counted_as_current": false,
-    "direct_lightweight_checks": "recorded in local publication receipt",
-    "agent_window_connected": false,
-    "service_reloaded": false,
-    "editor_refreshed": false,
-    "original_game_files_read": false,
-    "original_game_files_written": false,
     "runtime_verified": false,
-    "save_load_verified": false
+    "save_load_verified": false,
+    "changed_python_modules_compiled": 76,
+    "original_game_files_read": true,
+    "original_game_files_written": false,
+    "desktop_agent_window_connected": false,
+    "desktop_import_ranges_checked": [
+      [
+        1044,
+        1055
+      ],
+      [
+        24422,
+        24473
+      ],
+      [
+        51581,
+        51585
+      ]
+    ],
+    "unchanged_hcb_built_in_memory": [
+      [
+        1044,
+        1055
+      ]
+    ],
+    "syntax_dependency_and_sanitization_audit": true,
+    "isolated_backend_import": true,
+    "desktop_hcb_modules_imported": true
   },
   "requires_private_configuration": [
     "sources",
@@ -61,12 +78,18 @@
     "current_desktop_agent_and_portable_client_guide",
     "existing_transparent_png_fallback",
     "existing_image_credit_ed_and_compact_export_report_changes",
-    "sanitized_current_web_gui_without_feature_sync"
+    "sanitized_current_web_gui_without_feature_sync",
+    "desktop_original_hcb_selection_and_timeline_editing",
+    "desktop_hcb_agent_commands",
+    "original_script_and_preview_performance",
+    "hoshi_hd_fades_ambience_and_cross_line_camera_preview",
+    "hoshi_hd_date_background_transitions_and_portrait_motion",
+    "layered_illustration_loop_continuity_and_exit_timing"
   ],
   "test_games_included": false,
   "full_FVP_feature_coverage": false,
-  "gui_updated": true,
-  "gui_unchanged_since": "2026-10-22",
+  "gui_updated": false,
+  "gui_unchanged_since": "2026-11-30",
   "unfinished_audio_checkpoint_implementation_included": false,
   "desktop_included": true,
   "desktop_source": "desktop_candidate_20261025",

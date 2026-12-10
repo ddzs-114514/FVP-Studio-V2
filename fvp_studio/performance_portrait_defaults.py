@@ -481,7 +481,8 @@ def _cached_discovered_source(root: str, fingerprints: tuple) -> dict:
     return proof
 
 
-def _discovered_native_default(event, archive, common, metadata, alpha, archive_fingerprint):
+def _discovered_native_default(event, archive, common, metadata, alpha, archive_fingerprint,
+                               *, archive_digest=True):
     try:
         proof = deepcopy(_cached_discovered_source(str(archive.parent),
                          _source_code_fingerprints(archive.parent)))
@@ -507,7 +508,7 @@ def _discovered_native_default(event, archive, common, metadata, alpha, archive_
     height = nearest(metadata["height"] * form["rs"] * 720 /
                      (form["source_z"] * proof["viewport"][1]))
     target_scale = checked_portrait_scale(height, metadata["height"], _GENERIC_REFERENCE_DEPTH)
-    archive_sha = _cached_sha256(str(archive), archive_fingerprint)
+    archive_sha = _cached_sha256(str(archive), archive_fingerprint) if archive_digest else None
     if _fingerprint(archive) != archive_fingerprint:
         raise ValueError("来源立绘档案在解析期间变化，拒绝沿用大小证据")
     # New imports derive their bottom anchor from the source OP/default XY and
@@ -543,7 +544,7 @@ def _discovered_native_default(event, archive, common, metadata, alpha, archive_
         "size_contract": {
             "schema": "fvp-native-import-size/1", "body": common["body"],
             "body_sha256": metadata["payload_sha256"],
-            "archive_sha256": archive_sha,
+            **({"archive_sha256": archive_sha} if archive_digest else {}),
             "hcb_sha256": proof["hcb_sha256"], "exe_sha256": proof["exe_sha256"],
             "source_hcb": proof["source_hcb"], "source_exe": proof["source_exe"],
             "exe_evidence": deepcopy(proof["exe_evidence"]),
@@ -570,7 +571,8 @@ def _discovered_native_default(event, archive, common, metadata, alpha, archive_
     }
 
 
-def portrait_defaults(event: Mapping, *, require_source_size: bool = False) -> dict:
+def portrait_defaults(event: Mapping, *, require_source_size: bool = False,
+                      archive_digest: bool = True) -> dict:
     """Read a default; labelled legacy references require a compatibility caller.
 
     PortraitSwap with framing_policy=keep returns only Portrait identity fields;
@@ -619,7 +621,8 @@ def portrait_defaults(event: Mapping, *, require_source_size: bool = False) -> d
         }
 
     if require_source_size or kind == "PortraitSwap" or archive.name.casefold() == "graph.bin":
-        return _discovered_native_default(event, archive, common, metadata, alpha, archive_fingerprint)
+        return _discovered_native_default(event, archive, common, metadata, alpha, archive_fingerprint,
+                                          archive_digest=archive_digest)
     stage_x = _integer(event.get("stage_x", 640), "stage_x", -640, 1920)
     profiled = _profile_default(archive, body, common, stage_x, alpha)
     # Preserve Hoshimemo's accepted named profiles; newly imported paired
@@ -636,6 +639,6 @@ def portrait_defaults(event: Mapping, *, require_source_size: bool = False) -> d
     return _portrait_fallback(event, archive, common, metadata, alpha)
 
 
-def native_portrait_defaults(event: Mapping) -> dict:
+def native_portrait_defaults(event: Mapping, *, archive_digest: bool = True) -> dict:
     """The shared fail-closed size contract for all new native-size imports."""
-    return portrait_defaults(event, require_source_size=True)
+    return portrait_defaults(event, require_source_size=True, archive_digest=archive_digest)
